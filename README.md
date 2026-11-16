@@ -246,14 +246,19 @@ your shell, and displaying its value would not restore the closed wrapper endpoi
 
 ## Arguments and compatibility
 
-Fresh launches default to the physical directory where you run the wrapper,
-even when the shared server started elsewhere. The wrapper supplies native
-`--cd` for that default; an explicit `--cd` (`-C`) takes precedence. Ordinary
-`resume` and `fork` launches receive no default override and keep native saved
-session directory selection. On later session selection or reconnection, the
-wrapper clears only its matching automatic default from resume/fork requests,
-so saved session directories still apply. Explicit directory overrides retain
-native behavior.
+Interactive launches, including `resume`, `fork` and their `--last` forms,
+default to the physical directory where you run the wrapper, even when the
+shared server started elsewhere. The wrapper supplies native `--cd` for that
+default; an explicit `--cd` (`-C`) takes precedence, even if it names the launch
+directory. Startup session lists use that directory scope. Resume/fork activation
+requests clear only the matching wrapper default so saved session roots survive.
+
+After a correlated successful activation, directory-filtered native session
+lists follow the acknowledged effective directory, including temporary pickers
+and reconnection. Until a valid directory is acknowledged, the last scope stays
+in effect (initially the launch directory). Native All, `--all`, and deliberately
+unfiltered requests with absent/null directory scope remain unfiltered. Explicit
+directory overrides retain native behavior.
 
 For interactive launches, the wrapper forwards your arguments to the native
 Codex TUI, preserving quoted values, ordering, and argument boundaries, with that
@@ -559,6 +564,10 @@ work in repeated terminal snapshots, also cancels queued recovery.
 Native warnings appear through the typed warning notification; if delivery is
 unavailable, the existing bounded diagnostics show them after the TUI releases
 the terminal.
+
+Run the native checks with `python3 tests/native.test.py`. They require the
+installed native Codex CLI and the Tcl dependencies listed above, use private
+test environments, and block model, tool and hook work before execution.
 
 Run the offline checks with `tclsh tests/retry.test.tcl`. They use structured
 event fixtures, controlled timers, and a fake backend without model calls or

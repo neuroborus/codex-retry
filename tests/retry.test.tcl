@@ -4476,14 +4476,18 @@ foreach {arguments inject} {
     {--cd=} 0
     {--cd one -C two} 0
     {{a prompt} --cd elsewhere} 0
-    {resume} 0
-    {resume --last} 0
-    {resume --all} 0
-    {--yolo resume session} 0
-    {-m fixture resume --last --all} 0
-    {fork} 0
-    {fork session} 0
-    {fork --last --all} 0
+    {resume} 1
+    {resume --last} 1
+    {resume --all} 1
+    {--yolo resume session} 1
+    {-m fixture resume --last --all} 1
+    {fork} 1
+    {fork session} 1
+    {fork --last} 1
+    {fork --last --all} 1
+    {resume -- --cd /prompt/path} 1
+    {fork --last -C {explicit directory}} 0
+    {--cd {explicit directory} resume --last} 0
 } {
     set expected $arguments
     set expectedCwd ""
@@ -4492,7 +4496,7 @@ foreach {arguments inject} {
         set expectedCwd [pwd]
     }
     check {[cwd_arguments $arguments] eq $expected} "launch cwd changed native argument boundaries: $arguments"
-    check {$implicitCwd eq $expectedCwd} "launch cwd marker claimed an explicit or saved-session override: $arguments"
+    check {$implicitCwd eq $expectedCwd} "launch cwd marker claimed an explicit override: $arguments"
 }
 foreach option {-c --config --enable --disable -m --model --local-provider -p --profile
     -s --sandbox -a --ask-for-approval --add-dir -i --image} {
@@ -4507,10 +4511,20 @@ set physicalLaunch [file join $configScratch {physical launch}]
 file mkdir $physicalLaunch
 file link -symbolic [file join $configScratch launch-link] $physicalLaunch
 try {
+    foreach root [list $physicalLaunch [file join $configScratch {launch B}]] {
+        file mkdir $root
+        cd $root
+        foreach arguments {resume {resume --last} fork {fork --last}} {
+            check {[cwd_arguments $arguments] eq [linsert $arguments 0 --cd $root] &&
+                $implicitCwd eq $root} "resume/fork scope did not follow the launch root"
+        }
+    }
     cd [file join $configScratch launch-link]
     # A new wrapper process observes getcwd, rather than Tcl's cached cd path.
-    set probe "set argv0 cwd-launch\n[list source $launchScript]\nputs \[cwd_arguments {}\]"
-    check {[exec [info nameofexecutable] << $probe] eq [list --cd $physicalLaunch]} "launch cwd retained a logical symlink path"
+    foreach arguments {{} resume {resume --last} fork {fork --last}} {
+        set probe "set argv0 cwd-launch\n[list source $launchScript]\nputs \[[list cwd_arguments $arguments]\]"
+        check {[exec [info nameofexecutable] << $probe] eq [linsert $arguments 0 --cd $physicalLaunch]} "launch cwd retained a logical symlink path"
+    }
 } finally { cd $launchDirectory }
 
 # Only the wrapper's default may be removed from later session activations.
@@ -4527,13 +4541,13 @@ foreach arguments [list {} [list --cd [pwd]] [list -C [pwd]] \
               "metadata":{"cwd":@CWD@} }
         }]
         set adapted [cwd_client $json]
-        if {$arguments eq {}} {
+        if {$arguments in {{} {resume --last} {fork --last}}} {
             set object [::huddle::json2huddle $adapted]
             check {[huddle type $object params cwd] eq "null"} "synthetic cwd leaked into $method"
             huddle set object params cwd [huddle string [pwd]]
             check {[huddle equal $object [::huddle::json2huddle $json]]} "cwd filtering changed other fields or JSON types"
         } else {
-            check {$adapted eq $json} "cwd filtering changed an explicit override or startup resume/fork"
+            check {$adapted eq $json} "cwd filtering changed an explicit override"
         }
     }
 }
@@ -4543,7 +4557,7 @@ foreach params [list {{"threadId":"saved-session"}} {{"cwd":null}} {{"cwd":""}} 
     [json::write object cwd [json::write string "$implicitCwd/elsewhere"]] \
     [json::write object cwd [json::write string "$implicitCwd/"]] \
     [json::write object cwd [json::write array [json::write string $implicitCwd]]]] {
-    foreach method {thread/resume thread/fork} {
+    foreach method {thread/resume thread/fork thread/list} {
         set json [json::write object id 32 method [json::write string $method] params $params]
         check {[cwd_client $json] eq $json} "cwd filtering changed missing, null, different or non-string cwd"
     }
@@ -4558,7 +4572,7 @@ foreach envelope {{{"id":34,"result":{"cwd":@CWD@}}} \
     set json [string map [list @CWD@ [json::write string $implicitCwd]] $envelope]
     check {[cwd_client $json] eq $json} "cwd filtering interpreted a response or untyped method"
 }
-cwd_arguments {resume}
+cwd_arguments [list --cd [pwd]]
 
 # Recovery requires the newest typed activation reply, independently of retries.
 set transport::reattaching 0
@@ -4634,6 +4648,96 @@ activate 92 thread/start
 recovery::client {{"id":93,"method":"turn/start","params":{"threadId":"other","input":[]}}}
 activated 92 stale-after-turn
 check {$recovery::target eq ""} "unconfirmed thread work accepted a stale activation"
+
+# Picker scope retains only the newest correlated, typed effective directory.
+proc scope_reply {id thread root} {
+    retry::server [json::write object id $id result [json::write object \
+        thread [json::write object id [json::write string $thread]] cwd [json::write string $root]]]
+}
+proc scope_list {root} {
+    set json [string map [list @CWD@ [json::write string $::implicitCwd]] {
+        {"id":"scope-list","method":"thread/list","params":{"cwd":@CWD@,
+         "limit":25,"cursor":null,"archived":false,"sources":["cli"],
+         "metadata":{"cwd":@CWD@,"empty":{},"items":[]}},"extra":true}
+    }]
+    set expected [::huddle::json2huddle $json]
+    huddle set expected params cwd [huddle string $root]
+    check {[huddle equal [::huddle::json2huddle [cwd_client $json]] $expected]} \
+        "picker scope or unrelated JSON fields/types changed"
+    foreach params {{{}} {{"cwd":null}} {{"cwd":false}} {{"cwd":3}} {{"cwd":[]}} \
+        {{"cwd":""}} {{"cwd":"/deliberately/different"}}} {
+        set json [json::write object id 1 method [json::write string thread/list] params $params]
+        check {[cwd_client $json] eq $json} "native All, absent/null or deliberate list scope was rewritten"
+    }
+}
+cwd_arguments {resume --last}
+set recovery::seen {}
+set recovery::deleted {}
+set scopeB "$implicitCwd/saved B"
+set scopeC "$implicitCwd/saved C"
+scope_list $implicitCwd
+activate 1801 thread/start
+scope_reply {"1801"} wrong-id-type $scopeC
+retry::server [json::write object method [json::write string thread/started] params \
+    [json::write object thread [json::write object id [json::write string t1] cwd [json::write string $scopeC]]]]
+scope_list $implicitCwd
+activate 1802 thread/resume t1
+scope_reply 1801 stale $scopeC
+scope_list $implicitCwd
+scope_reply 1802 t1 $scopeB
+scope_list $scopeB
+scope_reply 1802 t1 $scopeC
+retry::server [json::write object method [json::write string thread/settings/updated] params \
+    [json::write object threadId [json::write string t1] threadSettings \
+        [json::write object cwd [json::write string $scopeC]]]]
+scope_list $scopeB
+set scopeId 1810
+foreach result {
+    {"error":{"code":-1,"message":"fixture"}}
+    {"result":{},"error":null}
+    {"result":[]}
+    {"result":{"thread":{"id":"wrong"},"cwd":"/wrong"}}
+    {"result":{"thread":{"id":73},"cwd":"/wrong"}}
+    {"result":{"thread":{"id":"t1"},"cwd":null}}
+    {"result":{"thread":{"id":"t1"},"cwd":false}}
+    {"result":{"thread":{"id":"t1"},"cwd":["/wrong"]}}
+    {"result":{"thread":{"id":"t1"},"cwd":""}}
+    {"result":{"thread":{"id":"t1"}}}
+    {"result":{"thread":{"id":"t1","ephemeral":true},"cwd":"/wrong"}}
+} {
+    activate [incr scopeId] thread/resume t1
+    scope_list $scopeB
+    retry::server "\{\"id\":$scopeId,$result\}"
+    scope_list $scopeB
+}
+activate 1830 thread/resume t1
+retry::server {{"id":1830,"method":null,"result":{"thread":{"id":"t1"},"cwd":"/wrong"}}}
+scope_list $scopeB
+scope_reply 1830 t1 $scopeC
+scope_list $scopeC
+activate 1830 thread/resume t1
+scope_reply 1830 t1 $scopeB
+scope_list $scopeC
+activate 1831 thread/resume t1
+recovery::client {{"id":1832,"method":"thread/resume","params":{"threadId":[]}}}
+scope_reply 1831 t1 $scopeB
+scope_reply 1832 t1 $scopeB
+scope_list $scopeC
+activate 1833 thread/fork t1
+scope_reply 1833 forked $scopeB
+scope_list $scopeB
+activate 1834 thread/resume t1
+scope_reply 1834 t1 $scopeC
+scope_list $scopeC
+foreach arguments [list [list -C [pwd]] [list --cd=[pwd]] [list -C[pwd]] \
+    [list resume --last --cd [pwd]]] {
+    cwd_arguments $arguments
+    set effectiveCwd $scopeB
+    set json [json::write object id 1 method [json::write string thread/list] params \
+        [json::write object cwd [json::write string [pwd]]]]
+    check {$implicitCwd eq "" && [cwd_client $json] eq $json} "explicit launch-root scope became implicit"
+}
+cwd_arguments [list --cd [pwd]]
 
 foreach arguments {{--yolo} {--dangerously-bypass-approvals-and-sandbox} {--config=--yolo} {-m --yolo} {-- --yolo}} expected {1 1 0 0 0} {
     resume_arguments $arguments
@@ -5217,6 +5321,41 @@ check {[dict size $timers] == 0} "reattachment adopted a pre-existing running tu
 transport::retire
 
 # Promoted picker activations and later primary reconnects share the cwd filter.
+proc routed_scope {root} {
+    set json [json::write object id [json::write string scope-list] \
+        method [json::write string thread/list] params [json::write object \
+            cwd [json::write string $::implicitCwd] limit 25 cursor null archived false sources {[]}]]
+    set expected [::huddle::json2huddle $json]
+    huddle set expected params cwd [huddle string $root]
+    connection $::client text $json $::transport::generation
+    check {[huddle equal [::huddle::json2huddle [lindex $::sent end]] $expected]} \
+        "primary picker list lost the acknowledged scope or JSON types"
+    foreach params {{{}} {{"cwd":null}} {{"cwd":"/deliberately/different"}}} {
+        set request [json::write object id 40 method [json::write string thread/list] params $params]
+        connection $::client text $request $::transport::generation
+        check {[lindex $::sent end] eq $request} "primary native All or deliberate list scope changed"
+    }
+    set ticket [incr ::transport::sequence]
+    set ::auxiliary::clients(scope-picker) scope-bridge
+    set ::auxiliary::backends(scope-bridge) scope-picker
+    set ::auxiliary::tickets(scope-picker) $ticket
+    set protected [list $::recovery::pending $::retry::usedIds $::effectiveCwd]
+    foreach request [list {{"id":"initialize","method":"initialize","params":{}}} $json \
+        {{"id":31,"method":"thread/list","params":{"cwd":null}}} \
+        {{"id":32,"method":"thread/list","params":{}}}] {
+        auxiliary::event $ticket scope-picker text $request
+        set forwarded [lindex [lindex $::routed end] 1]
+        if {$request eq $json} {
+            check {[huddle equal [::huddle::json2huddle $forwarded] $expected]} \
+                "temporary picker list lost the acknowledged scope or JSON types"
+        } else { check {$forwarded eq $request} "temporary picker initialization or All scope changed" }
+    }
+    auxiliary::backend $ticket scope-bridge text \
+        {{"id":31,"result":{"thread":{"id":"t1"},"cwd":"/unrelated-picker"}}}
+    check {[list $::recovery::pending $::retry::usedIds $::effectiveCwd] eq $protected} \
+        "temporary picker traffic changed primary activation ownership"
+    auxiliary::close scope-picker
+}
 cwd_arguments {}
 set cwdResume [::huddle::json2huddle $resumeRequest]
 huddle set cwdResume params cwd [huddle string $implicitCwd]
@@ -5229,13 +5368,33 @@ auxiliary::event $ticket cwd-client text $cwdResume
 check {$client eq "cwd-client" && \
     [huddle type [::huddle::json2huddle [lindex $sent end]] params cwd] eq "null"} \
     "picker promotion bypassed the synthetic cwd filter"
+routed_scope $implicitCwd
+scope_reply 31 t1 $scopeB
+routed_scope $scopeB
+set cwdSwitch [::huddle::json2huddle $cwdResume]
+huddle set cwdSwitch id [huddle number 32]
+connection $client text [json_dump $cwdSwitch] $ticket
+scope_reply 31 t1 $scopeC
+routed_scope $scopeB
+scope_reply 32 t1 $scopeC
+routed_scope $scopeC
 transport::retire
-check {$implicitCwd eq [pwd]} "transport retirement lost the launch cwd marker"
-connection fresh-client text $cwdResume
+check {$implicitCwd eq [pwd] && $effectiveCwd eq $scopeC} "transport retirement lost the acknowledged cwd"
+set oldCwdTicket $ticket
+connection fresh-client connect "" $transport::generation
+set backend fresh-bridge
+connection fresh-client text $cwdResume $transport::generation
 check {[huddle type [::huddle::json2huddle [lindex $sent end]] params cwd] eq "null"} \
     "primary reconnection bypassed the synthetic cwd filter"
+routed_scope $scopeC
+set cwdReply [json::write object id 31 result [json::write object \
+    thread [json::write object id [json::write string t1]] cwd [json::write string $scopeB]]]
+backend_event fresh-bridge text $cwdReply $oldCwdTicket
+routed_scope $scopeC
+backend_event fresh-bridge text $cwdReply $transport::generation
+routed_scope $scopeB
 transport::retire
-cwd_arguments {resume}
+cwd_arguments [list --cd [pwd]]
 
 # Already queued upgrade/handshake callbacks must not close a reused channel.
 set channel [file tempfile callbackPath]
@@ -6320,12 +6479,12 @@ set failed [catch {
                 set flag --yolo
                 if {$mode eq "fresh-alias"} { set flag --dangerously-bypass-approvals-and-sandbox }
                 set launch [list $flag {quoted launch prompt é}]
-                set remaining [list --cd [pwd] {quoted launch prompt é}]
+                set remaining [list {quoted launch prompt é}]
             }
             ordinary { set launch $remaining }
         }
         set shared [list -c {fixture="with spaces"} --enable fixture]
-        set env(YOLO_FIXTURE_ARGUMENTS) [concat $remaining $shared]
+        set env(YOLO_FIXTURE_ARGUMENTS) [concat [list --cd [pwd]] $remaining $shared]
         set failureText ""
         switch $mode {
             startup-rejection { set failureText "fixture shared startup rejection" }
@@ -6567,18 +6726,23 @@ puts $channel {
         if {$character eq "\032" && [string match ctrl-z* $::mode]} {
             # Like native: release the terminal, stop the own (orphaned) process
             # group, then wait about a second, counting steps rather than time.
+            # Measure every gap from before release: the wrapper can stop this
+            # child before its first waiting step, including during stty.
+            set ::continued 0
+            set longest 0
+            set start [clock milliseconds]
             puts -nonewline "\033\[?2004l"
             flush stdout
             exec stty $::terminalMode <@stdin
-            set ::continued 0
             catch {exec kill -TSTP 0}
-            set longest 0
             for {set i 0} {$i < 100 && !$::continued} {incr i} {
-                set start [clock milliseconds]
                 after 10
-                set longest [expr {max($longest, [clock milliseconds] - $start)}]
+                set now [clock milliseconds]
+                set longest [expr {max($longest, $now - $start)}]
+                set start $now
             }
             exec stty raw -echo <@stdin
+            set longest [expr {max($longest, [clock milliseconds] - $start)}]
             puts "\033\[?2004hTUI_RESUMED continued=$::continued longest=$longest"
             flush stdout
             return
@@ -6847,7 +7011,7 @@ set diagnosticDriver {
             error "failed in-session reload was not exercised: $output"
         }
         if {[string match ctrl-z* $mode]} {
-            # A stopped TUI spends the held interval inside one waiting step.
+            # The held interval spans terminal release or a waiting step.
             if {!$sentSuspend || ![regexp {TUI_RESUMED continued=1 longest=(\d+)} $output -> longest] || \
                 [string first BURST_INPUT_OK $output] < 0 || [string first BURST_PROTOCOL_OK $output] < 0} {
                 error "suspended TUI did not resume its session, input and protocol: $output"

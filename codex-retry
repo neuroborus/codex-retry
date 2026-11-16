@@ -1486,6 +1486,10 @@ proc recovery::server {object message {automaticValid 0}} {
         }
     }
     set target $id
+    # Only this newest acknowledged foreground activation may move picker scope.
+    if {[automatic::text $object result cwd] ne ""} {
+        set ::effectiveCwd [huddle get_stripped $object result cwd]
+    }
     if {$automaticValid} { automatic::selected $object $id result }
     if {![huddle exists $object result approvalPolicy] || \
         [huddle type $object result approvalPolicy] ne "string" || \
@@ -2399,6 +2403,7 @@ proc auxiliary::event {ticket socket type message} {
                         return
                     }
                 }
+                set message [cwd_client $message $object]
                 if {[websocket::send $clients($socket) text $message] < 0} { close $socket }
             }
             close - disconnect - error - timeout - binary { close $socket }
@@ -2944,16 +2949,25 @@ proc detached_value {argument} {
     }}]
 }
 
-# This launch-only default outlives transport reconnections of the same TUI.
+# These scopes outlive transport reconnections of the same TUI.
 set ::implicitCwd ""
+set ::effectiveCwd ""
 proc cwd_client {json {object ""}} {
     if {$::implicitCwd eq ""} { return $json }
     if {$object eq ""} { set object [automatic::decode $json] }
-    if {[automatic::text $object method] in {thread/resume thread/fork} && \
-        [automatic::is $object string params cwd] && \
+    if {[automatic::is $object string params cwd] && \
         [huddle get_stripped $object params cwd] eq $::implicitCwd} {
-        # Native retains remote --cd across session changes; saved roots must win.
-        huddle set object params cwd [huddle null]
+        switch -- [automatic::text $object method] {
+            thread/resume - thread/fork {
+                # Native retains remote --cd; saved session roots must win.
+                huddle set object params cwd [huddle null]
+            }
+            thread/list {
+                if {$::effectiveCwd eq "" || $::effectiveCwd eq $::implicitCwd} { return $json }
+                huddle set object params cwd [huddle string $::effectiveCwd]
+            }
+            default { return $json }
+        }
         return [json_dump $object]
     }
     return $json
@@ -2961,17 +2975,14 @@ proc cwd_client {json {object ""}} {
 
 proc cwd_arguments {arguments} {
     set ::implicitCwd ""
-    set command ""
+    set ::effectiveCwd ""
     for {set i 0} {$i < [llength $arguments]} {incr i} {
         set argument [lindex $arguments $i]
         if {$argument eq "--"} { break }
         if {$argument in {-C --cd} || [regexp {^--cd=|^-C.+} $argument]} { return $arguments }
         if {[detached_value $argument]} { incr i; continue }
-        if {$command eq "" && ![string match -* $argument]} { set command $argument }
     }
-    # Remote thread/start otherwise inherits the shared daemon's unrelated cwd.
-    # Saved sessions keep native cwd selection, including startup pickers.
-    if {$command in {resume fork}} { return $arguments }
+    # Remote starts and startup pickers otherwise inherit the daemon's cwd.
     set ::implicitCwd [pwd]
     return [linsert $arguments 0 --cd $::implicitCwd]
 }

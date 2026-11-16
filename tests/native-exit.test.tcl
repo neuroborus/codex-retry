@@ -1,5 +1,75 @@
 #!/usr/bin/env tclsh
 
+# Export the owned initialization proof before loading the native fixture.
+if {$argv eq {--initialization-driver}} {
+    puts -nonewline {# CODEX_RETRY_NATIVE_INITIALIZATION_DRIVER_V1
+
+set timeout 25
+log_user 0
+set stty_init {rows 24 columns 80}
+set failed [catch {
+spawn -noecho expect -c {
+set argv0 native-smoke
+source codex-retry
+rename retry::client retry::native_client
+proc retry::client {text} {
+set message [json::json2dict $text]
+if {[field $message method] eq "initialize"} {set ::nativeInitializeId [field $message id]}
+if {[field $message method] in {turn/start turn/steer thread/compact/start}} {error "native smoke attempted inference"}
+if {[field $message method] ni {initialize initialized}} {error "native initialization permits metadata handshake only"}
+retry::native_client $text
+}
+rename retry::server retry::native_server
+proc retry::server {text} {
+set message [json::json2dict $text]
+set visible [retry::native_server $text]
+if {[info exists ::nativeInitializeId] && [dict exists $message id] && [field $message id] eq $::nativeInitializeId && [dict exists $message result]} {
+puts stderr NATIVE_INITIALIZED
+flush stderr
+}
+return $visible
+}
+exit [main {--no-alt-screen}]
+}
+set wrapperSpawn $spawn_id
+set wrapper [exp_pid]
+expect {
+-re {\x1b\[6n} {send -- "\033\[1;1R"; exp_continue -continue_timer}
+-exact NATIVE_INITIALIZED {}
+timeout {error "native initialization timeout"}
+eof {error "native initialization failed"}
+}
+exec kill -TERM $wrapper
+expect {
+-re {\x1b\[6n} {send -- "\033\[1;1R"; exp_continue -continue_timer}
+eof {}
+timeout {error "native exit timeout"}
+}
+set result [wait -i $wrapperSpawn]
+if {[lindex $result 2] != 0 || [lindex $result 3] != 143} {error "native exit failed"}
+} message]
+if {$failed} {
+if {[info exists wrapper]} {
+catch {exec kill -TERM $wrapper}
+catch {expect -timeout 2 eof}
+catch {exec kill -KILL $wrapper}
+}
+# Only fixed failure IDs cross back to Python, without exception payloads.
+set failures {
+{native initialization timeout}
+{native initialization failed}
+{native exit timeout}
+{native exit failed}
+}
+set index [lsearch -exact $failures $message]
+exit [expr {$index < 0 ? 5 : $index + 1}]
+}
+puts "PASS: native TUI initialization with inference requests blocked"
+exit 0
+}
+    exit 0
+}
+
 # The native launcher supplies a private directory and PTY observations over
 # stdin. This fixture owns the fake backend and all presentation assertions.
 package require json
@@ -17,6 +87,21 @@ foreach level [logger::levels] {
 
 proc check {condition message} {
     if {![uplevel 1 [list expr $condition]]} { error $message }
+}
+proc reject_request {method predicate} {
+    # Emit one bounded protocol label, never IDs, values or request payloads.
+    if {![info exists ::rejectionReported]} {
+        set ::rejectionReported 1
+        if {[string length $method] > 96 || \
+            ![regexp {^[A-Za-z][A-Za-z0-9_]*(/[A-Za-z][A-Za-z0-9_]*)*$} $method]} {
+            set method invalid-method
+        }
+        catch {
+            puts stderr "native fixture rejection: method=$method predicate=$predicate"
+            flush stderr
+        }
+    }
+    error "native characterization blocked unsupported request"
 }
 proc js {value} { json::write string $value }
 proc control {action args} {
@@ -216,6 +301,12 @@ set pickedRoot [file join $scratch picked-session]
 foreach directory [list $launchRoot $serverRoot $explicitRoot $savedRoot $pickedRoot] {
     file mkdir $directory
 }
+# Trust only these declared fixture-owned roots, never incoming request paths.
+set trustedRoots [list $scratch $launchRoot $serverRoot $explicitRoot $savedRoot $pickedRoot]
+set trustedProjects [huddle create]
+foreach root $trustedRoots {
+    huddle set trustedProjects $root [huddle create trust_level [huddle string trusted]]
+}
 set threadId 01900000-0000-7000-8000-000000000001
 set turnId 01900000-0000-7000-8000-000000000002
 set random [open /dev/urandom rb]
@@ -283,8 +374,8 @@ proc result_for {method message object} {
     set turn $::turn
     set turnId $::turnId
     set item $::item
-    if {$method in {thread/resume thread/read thread/turns/list thread/items/list
-        thread/goal/get thread/queue/list thread/backgroundTerminals/list thread/unsubscribe
+    if {$method in {thread/resume thread/read thread/readState/update thread/turns/list thread/items/list thread/items/read
+        thread/goal/get thread/queue/list thread/backgroundTerminals/list thread/attachment/list thread/unsubscribe
         account/usage/read}} {
         set requested [dict get $message params threadId]
         check {$requested in [list $threadId $pickedId $decoyId]} "unrelated session requested"
@@ -320,7 +411,9 @@ proc result_for {method message object} {
             }]
         }
         config/read {
-            return {{"config":{"model":"fixture","model_provider":"openai","approval_policy":"on-request","sandbox_mode":"read-only"},"origins":{},"layers":[]}}
+            set result [::huddle::json2huddle {{"config":{"model":"fixture","model_provider":"openai","approval_policy":"on-request","sandbox_mode":"read-only"},"origins":{},"layers":[]}}]
+            huddle set result config projects $::trustedProjects
+            return [huddle jsondump $result "" ""]
         }
         configRequirements/read { return {{"requirements":null,"supportsIndependentSpeedModes":true}} }
         account/read { return {{"account":null,"requiresOpenaiAuth":false,"workspaceRouting":null}} }
@@ -333,34 +426,77 @@ proc result_for {method message object} {
             return {{"summary":{"lifetimeTokens":null,"peakDailyTokens":null,"longestRunningTurnSec":null,"currentStreakDays":null,"longestStreakDays":null},"dailyUsageBuckets":null,"threadUsage":null}}
         }
         plugin/list { return {{"marketplaces":[],"marketplaceLoadErrors":[],"featuredPluginIds":[]}} }
+        plugin/installed { return {{"marketplaces":[],"marketplaceLoadErrors":[]}} }
         model/list {
             return {{"data":[{"id":"fixture","model":"fixture","displayName":"fixture","description":"Neutral fixture","hidden":false,"isDefault":true,"supportedReasoningEfforts":[],"defaultReasoningEffort":"medium","inputModalities":["text"],"supportsPersonality":false,"additionalSpeedTiers":[],"serviceTiers":[]}],"nextCursor":null}}
         }
+        modelProvider/capabilities/read { return {{"imageGeneration":false,"webSearch":false}} }
         thread/loaded/list {
             # The initial synthetic session is already loaded by this server.
             set loaded [json::write array [js $threadId]]
             if {$::selectedId eq $pickedId} { set loaded [json::write array [js $threadId] [js $pickedId]] }
             return [json::write object data $loaded nextCursor null]
         }
-        thread/list {
+        thread/list - thread/search {
             # Searching must move selection away from the newer default row.
-            set data [json::write array [list_thread $decoyThread] [list_thread $pickedThread] [list_thread $thread]]
-            if {[huddle exists $object params searchTerm] && \
-                [huddle type $object params searchTerm] eq "string" && \
-                [dict get $message params searchTerm] ne ""} {
-                set data {[]}
-                if {[string first [string tolower [dict get $message params searchTerm]] \
-                    "picker target"] >= 0} { set data [json::write array [list_thread $pickedThread]] }
+            if {$method eq "thread/search"} {
+                if {![huddle exists $object params searchTerm]} { reject_request $method search-term-present }
+                if {[huddle type $object params searchTerm] ne "string"} { reject_request $method search-term-string }
+                if {[huddle get_stripped $object params searchTerm] eq ""} { reject_request $method search-term-nonempty }
             }
+            set rows {}
+            foreach candidate [list $decoyThread $pickedThread $thread] {
+                set entry [::huddle::json2huddle $candidate]
+                if {[huddle exists $object params cwd] && [huddle type $object params cwd] eq "string" && \
+                    [huddle get_stripped $object params cwd] ne [huddle get_stripped $entry cwd]} { continue }
+                if {[huddle exists $object params searchTerm] && \
+                    [huddle type $object params searchTerm] eq "string" && \
+                    [string first [string tolower [huddle get_stripped $object params searchTerm]] \
+                        [string tolower [huddle get_stripped $entry preview]]] < 0} { continue }
+                set row [list_thread $candidate]
+                if {$method eq "thread/search"} {
+                    set row [json::write object thread $row snippet [js [huddle get_stripped $entry preview]]]
+                }
+                lappend rows $row
+            }
+            set data [json::write array {*}$rows]
             return [json::write object data $data nextCursor null backwardsCursor null]
         }
         thread/read { return [json::write object thread $thread] }
+        thread/readState/update {
+            # Native selection acknowledges inbox metadata, never model work.
+            if {![huddle exists $object params operation type]} { reject_request $method operation-type-present }
+            if {[huddle type $object params operation type] ne "string"} { reject_request $method operation-type-string }
+            if {[huddle get_stripped $object params operation type] ni {read unread}} { reject_request $method operation-type-enum }
+            if {[huddle exists $object params expectedRevision] && \
+                [huddle type $object params expectedRevision] ni {string null}} {
+                reject_request $method expected-revision-type
+            }
+            set firstUnread null
+            if {[huddle get_stripped $object params operation type] eq "unread"} {
+                set firstUnread {{"type":"threadStart"}}
+            }
+            return [json::write object readState [json::write object revision [js fixture-read] firstUnread $firstUnread]]
+        }
         thread/goal/get { return {{"goal":null}} }
-        thread/queue/list - thread/backgroundTerminals/list { return {{"data":[],"nextCursor":null}} }
+        thread/queue/list - thread/backgroundTerminals/list - thread/attachment/list -
+        thread/attachmentOwner/list - project/list - threadSection/list { return {{"data":[],"nextCursor":null}} }
         thread/turns/list {
             return [json::write object data [json::write array $turn] nextCursor null backwardsCursor null]
         }
-        thread/items/list {
+        thread/items/list - thread/items/read {
+            if {$method eq "thread/items/read"} {
+                check {[dict get $message params turnId] eq $turnId && \
+                    [huddle exists $object params itemIds] && \
+                    [huddle type $object params itemIds] eq "list"} "unrelated session requested"
+                set ids [huddle get $object params itemIds]
+                check {[huddle llength $ids] >= 1 && [huddle llength $ids] <= 100} "unbounded native request"
+                set itemId [huddle get_stripped [::huddle::json2huddle $item] id]
+                for {set i 0} {$i < [huddle llength $ids]} {incr i} {
+                    check {[huddle type $ids $i] eq "string" && \
+                        [huddle get_stripped $ids $i] eq $itemId} "unrelated session requested"
+                }
+            }
             set entry [json::write object turnId [js $turnId] item $item startedAtMs null completedAtMs null]
             return [json::write object data [json::write array $entry] nextCursor null backwardsCursor null]
         }
@@ -369,7 +505,7 @@ proc result_for {method message object} {
             return {{"data":[],"nextCursor":null,"backwardsCursor":null}}
         }
         thread/unsubscribe { return {{"status":"unsubscribed"}} }
-        default { error "native characterization blocked unsupported request" }
+        default { reject_request $method method-allowlist }
     }
 }
 
@@ -443,12 +579,21 @@ proc connection {socket type text} {
                         set ::snapshotRequested 0
                     }
                 }
-                if {$method eq "thread/list" && $socket ne $::peer} {
+                # Native pickers may reuse the primary connection or open a
+                # temporary one. Observe their requests during the picker flow.
+                if {$method eq "thread/list" && $::pickerStage in {
+                    cancel cancel_ready cancel_ready_all reopen search_ready search_ready_all
+                }} {
                     incr ::pickerLists
+                    if {$::wrapped && [huddle exists $object params cwd] && \
+                        [huddle type $object params cwd] eq "string"} {
+                        check {[huddle get_stripped $object params cwd] eq $::savedRoot} "native session lifecycle was incomplete"
+                    }
                     switch $::pickerStage {
                         cancel { set ::pickerStage cancel_ready }
                         reopen { set ::pickerStage search_ready }
                     }
+                    picker_scope $object
                 }
             }
             disconnect {
@@ -457,10 +602,6 @@ proc connection {socket type text} {
                     if {$::reconnectStage eq "waiting"} {
                         set ::peer ""
                     } else { set ::disconnected 1 }
-                }
-                if {$socket ne $::peer && $::pickerStage eq "cancelling"} {
-                    set ::pickerStage reopen
-                    after 100 open_picker
                 }
                 finish
             }
@@ -523,6 +664,9 @@ set footerRestored 0
 set pickedPresented 0
 set selectedId $threadId
 set pickerStage initial
+set pickerFiltered 0
+set pickerScoped 0
+set pickerAll 0
 proc native_input {bytes} {
     control input data [js [binary encode base64 -maxlen 0 $bytes]]
 }
@@ -553,7 +697,18 @@ proc native_type {text {done {}}} {
     }
 }
 proc open_picker {} {
-    native_type /resume {native_input "\r"}
+    native_type /resume {submit_picker 0}
+}
+proc submit_picker {attempt} {
+    # A key-write acknowledgement does not prove that the composer consumed it.
+    # Submit the slash command only after its complete draft has been painted.
+    if {![screen::composer /resume]} {
+        check {$attempt < 20} "native never entered interactive mode after rendering history"
+        after 100 [list submit_picker [expr {$attempt + 1}]]
+        return
+    }
+    set ::pickerScopeFrame $::screen::frames
+    native_input "\r"
 }
 proc select_picker {} {
     if {$::pickerStage eq "search_typed"} {
@@ -564,13 +719,52 @@ proc select_picker {} {
         native_input "\r"
     }
 }
+proc picker_scope {object} {
+    set ::pickerFiltered [expr {[huddle exists $object params cwd] && \
+        [huddle type $object params cwd] eq "string"}]
+    if {$::pickerFiltered} {
+        incr ::pickerScoped
+    } else {
+        if {[string match *_all $::pickerStage]} {
+            set ::pickerStage [string range $::pickerStage 0 end-4]
+            incr ::pickerAll
+        }
+    }
+    # Protocol and PTY observations can arrive in either order. The frame
+    # baseline belongs to the input, not the later list request callback.
+    picker_presented
+}
 proc picker_presented {} {
+    if {$::pickerStage eq "cancelling"} {
+        # Cancellation is a UI transition, not a temporary bridge disconnect.
+        # Require a new complete frame returning to the empty composer before
+        # reopening, regardless of which connection served the picker.
+        if {[screen::cleared {*}$::pickerCancelState] &&
+            [string first Decoyfixture [screen::text]] < 0 &&
+            [string first Pickertarget [screen::text]] < 0} {
+            set ::pickerStage reopen
+            after 100 open_picker
+        }
+        return
+    }
     if {$::pickerStage ni {cancel_ready search_ready}} { return }
+    if {![info exists ::pickerScopeFrame] || \
+        $::screen::frames <= $::pickerScopeFrame || \
+        $::screen::synchronized || $::screen::pending ne ""} { return }
     set screen [screen::text]
+    if {$::pickerFiltered} {
+        # Native 0.167.2 initially focuses Filter with an empty query. Left
+        # changes Cwd to All, including when the Repo filter is available.
+        append ::pickerStage _all
+        set ::pickerScopeFrame $::screen::frames
+        native_input "\033\[D"
+        return
+    }
     if {[string first Decoyfixture $screen] < 0 || \
         [string first Pickertarget $screen] < 0} { return }
     if {$::pickerStage eq "cancel_ready"} {
         set ::pickerStage cancelling
+        set ::pickerCancelState [list /resume [lindex $::pickerClearState 1] $::screen::frames]
         native_input "\033"
     } else {
         set ::pickerStage searching
@@ -586,6 +780,33 @@ set disablePaste "\033\[?2004l"
 proc quit_native {} {
     set ::quitOffset [string length $::output]
     control input data [js [binary encode base64 -maxlen 0 "\004"]]
+}
+proc native_timeout {} {
+    set message "native exit characterization timed out"
+    if {$::nativeHandler eq "connection"} {
+        switch -- $::pickerStage {
+            preparing - ready - opening {
+                set message "native never entered interactive mode after rendering history"
+            }
+            cancel - cancel_ready - cancel_ready_all - cancelling - reopen -
+            search_ready - search_ready_all - searching - search_typed - selecting {
+                set message "native exit timeout awaiting thread resume"
+            }
+            picked {
+                set message "native exit timeout awaiting rendered history"
+                if {$::pickedPresented} {
+                    switch -- $::reconnectStage {
+                        waiting { set message "native exit timeout awaiting thread resume" }
+                        initial - draft - restored - editing - suspending - exit-draft - clearing {
+                            set message "native never entered interactive mode after rendering history"
+                        }
+                        verified { set message "native exit timeout awaiting native exit" }
+                    }
+                }
+            }
+        }
+    }
+    bgerror $message
 }
 proc observe {event} {
     switch -- [dict get $event event] {
@@ -668,23 +889,23 @@ proc observe {event} {
                 after 100 {control snapshot}
                 return
             }
-            # Initial replay can replace usage received alongside the resume
-            # reply. Publish the same cumulative snapshot once the UI is live,
-            # then let its event loop consume it before requesting normal exit.
+            if {!$::wrapped && $::reconnectStage eq "exit-draft" && \
+                ![screen::composer CWD_READY]} {
+                check {[incr ::composerAttempts] <= 20} "native never entered interactive mode after rendering history"
+                after 100 {control snapshot}
+                return
+            }
+            # Composer probes remain literal drafts and are cleared without
+            # submitting a turn. Elapsed time alone cannot establish readiness.
             if {$::pickerStage eq "initial"} {
-                if {$::wrapped} {
-                    # The snapshot observes the wrapper's outer PTY. Prove the
-                    # inner TUI accepts edits before sending a picker command.
-                    set ::pickerStage preparing
-                    after 100 {native_type CWD_READY {
-                        set ::pickerStage ready
-                        set ::composerAttempts 0
-                        control snapshot
-                    }}
-                } else {
-                    set ::pickerStage cancel
-                    after 100 open_picker
-                }
+                # A raw-mode snapshot can precede composer readiness. Prove
+                # edits and their clear in both native and wrapped launches.
+                set ::pickerStage preparing
+                after 100 {native_type CWD_READY {
+                    set ::pickerStage ready
+                    set ::composerAttempts 0
+                    control snapshot
+                }}
             } elseif {$::pickerStage eq "ready"} {
                 if {![screen::composer CWD_READY]} {
                     check {[incr ::composerAttempts] <= 20} "native never entered interactive mode after rendering history"
@@ -717,9 +938,17 @@ proc observe {event} {
                         [string first RECONNECT_DRAFT [screen::text]] >= 0} "native session lifecycle was incomplete"
                     set ::reconnectStage editing
                     native_input "\177!"
+                } elseif {$::reconnectStage eq "initial"} {
+                    set ::reconnectStage exit-draft
+                    native_type CWD_READY {
+                        set ::composerAttempts 0
+                        control snapshot
+                    }
                 } else {
+                    check {$::reconnectStage eq "exit-draft"} "native session lifecycle was incomplete"
+                    set ::reconnectStage clearing
                     token_usage
-                    after 100 quit_native
+                    set ::clearState [clear_native CWD_READY]
                 }
             }
         }
@@ -739,12 +968,13 @@ proc finish {} {
     if {!$::exited || !$::disconnected || [dict size $::peers] != 0} { return }
     set expectedResumes [expr {$::wrapped ? 3 : 2}]
     check {$::resumed == $expectedResumes && $::selectedId eq $::pickedId && $::quitOffset >= 0 && $::footerRestored} "native session lifecycle was incomplete"
-    check {$::connections >= ($::wrapped ? 4 : 3) && $::pickerLists >= 2 && $::pickerSearches == 1} "native session lifecycle was incomplete"
+    check {$::pickerLists >= 2 && $::pickerSearches == 1} "native session lifecycle was incomplete"
     check {[llength [lsearch -all -exact $::methods initialize]] == $::connections && \
         [llength [lsearch -all -exact $::methods initialized]] >= 1} "native metadata handshake was incomplete"
+    check {$::reconnectStage eq "verified"} "native session lifecycle was incomplete"
     if {$::wrapped} {
-        check {$::reconnectStage eq "verified" &&
-            [llength [lsearch -all -exact $::initializeIds initialize]] >= 2} "native metadata handshake was incomplete"
+        check {[llength [lsearch -all -exact $::initializeIds initialize]] >= 2} "native metadata handshake was incomplete"
+        check {$::pickerScoped >= 1 && $::pickerAll >= 1} "native session lifecycle was incomplete"
     }
     set boundary [string last $::disablePaste $::output]
     set enabled [string last $::enablePaste $::output]
@@ -821,17 +1051,40 @@ proc read_control {} {
     } message]} { bgerror $message }
 }
 
-# Two short native launches share the rejecting metadata backend. The first
-# starts fresh with YOLO, selects an unloaded saved session and reconnects;
-# the second proves an explicit path with spaces reaches thread/start unchanged.
+# Bounded native launches check startup scopes, saved roots and reconnection
+# against the same rejecting metadata backend, without submitting a model turn.
 proc cwd_probe_event {socket type text} {
     if {[catch {
-        if {$type ne "text"} { return }
+        if {$type ne "text"} {
+            if {$type in {disconnect close}} { dict unset ::peers $socket }
+            return
+        }
         check {[incr ::probeRequests] <= 128} "unbounded native metadata requests"
         set message [json::json2dict $text]
         set method [dict get $message method]
         if {$method eq "initialized"} { return }
         set object [::huddle::json2huddle $text]
+        if {$::probeList} {
+            check {$method ni {thread/start thread/resume thread/fork}} "native session lifecycle was incomplete"
+        }
+        if {$method eq "thread/list"} {
+            picker_scope $object
+            if {$::probeList || $::probePhase eq "scope-picker"} {
+                set expected [expr {$::probeList ? $::probeScope : $::pickedRoot}]
+                if {$expected eq ""} {
+                    check {![huddle exists $object params cwd] || \
+                        [huddle type $object params cwd] eq "null"} "native session lifecycle was incomplete"
+                } else {
+                    check {[huddle exists $object params cwd] && \
+                        [huddle type $object params cwd] eq "string" && \
+                        [huddle get_stripped $object params cwd] eq $expected} "native session lifecycle was incomplete"
+                }
+                if {$::probeList} {
+                    check {[dict get $message params limit] == $::probeLimit} "native session lifecycle was incomplete"
+                    set ::probePhase scoped
+                } else { set ::probeScopeSeen 1 }
+            }
+        }
         if {$method eq "thread/start"} {
             set root $::serverRoot
             if {[huddle exists $object params cwd] && [huddle type $object params cwd] eq "string"} {
@@ -869,19 +1122,10 @@ proc cwd_probe_event {socket type text} {
             }
             # result_for is an allowlist: every work API fails before execution.
             set result [result_for $method $message $object]
-            if {$method eq "config/read"} {
-                # Remote folder consent reads the synthetic server's config.
-                set result [::huddle::json2huddle $result]
-                set projects [huddle create]
-                foreach root [list $::launchRoot $::explicitRoot $::savedRoot $::pickedRoot] {
-                    huddle set projects $root [huddle create trust_level [huddle string trusted]]
-                }
-                huddle set result config projects $projects
-                set result [huddle jsondump $result "" ""]
-            }
         }
         websocket::send $socket text [json::write object \
             id [huddle jsondump [huddle get $object id] "" ""] result $result]
+        if {$::probeList && $::probePhase eq "scoped"} { set ::probeDone 1 }
         if {$method eq "thread/resume"} {
             check {[dict get $message params threadId] eq $::pickedId && \
                 $::probePhase in {picker reconnecting}} "native session lifecycle was incomplete"
@@ -946,6 +1190,21 @@ proc cwd_probe_output {bytes} {
             }
         }
         if {$::probePhase eq "finishing" && [screen::composer CWD_READY]} {
+            set ::probePhase scope-opening
+            set ::probeClearState [clear_native CWD_READY]
+        }
+        if {$::probePhase eq "scope-opening" && [screen::cleared {*}$::probeClearState]} {
+            set ::probePhase scope-picker
+            open_picker
+        }
+        if {$::probePhase eq "scope-picker" && $::probeScopeSeen && \
+            [string first Pickertarget [screen::text]] >= 0 && \
+            [string first Decoyfixture [screen::text]] < 0} {
+            set ::probePhase scope-returning
+            native_input "\033"
+            after 100 {native_type CWD_READY}
+        }
+        if {$::probePhase eq "scope-returning" && [screen::composer CWD_READY]} {
             set ::probePhase closing
             set ::probeClearState [clear_native CWD_READY]
         }
@@ -961,7 +1220,7 @@ proc cwd_probe_output {bytes} {
 proc cwd_probes {} {
     package require Expect
     set environment [array get ::env]
-    set directory [pwd]
+    set originalDirectory [pwd]
     set logging [log_user]
     log_user 0
     set ::stty_init {rows 36 columns 180}
@@ -996,7 +1255,7 @@ proc cwd_probes {} {
         file mkdir $::env(HOME)
         # Trust only fixture-owned roots in this private native configuration.
         set channel [open [file join $::env(CODEX_HOME) config.toml] w]
-        foreach root [list $::launchRoot $::explicitRoot $::savedRoot $::pickedRoot] {
+        foreach root $::trustedRoots {
             puts $channel [format {[projects.%s]} [js $root]]
             puts $channel {trust_level = "trusted"}
         }
@@ -1007,10 +1266,23 @@ proc cwd_probes {} {
         set ::env(LANG) C.UTF-8
         set ::env(NATIVE_EXIT_ENDPOINT) $::endpoint
         set ::env(NATIVE_EXIT_TOKEN) $::token
-        cd $::launchRoot
         set ::nativeHandler cwd_probe_event
-        foreach ::probeExplicit {0 1} {
-            set ::probeRoot [expr {$::probeExplicit ? $::explicitRoot : $::launchRoot}]
+        set cases {}
+        foreach root [list $::launchRoot $::explicitRoot] {
+            foreach arguments {resume {resume --last} fork {fork --last}} {
+                lappend cases [list $root $arguments list $root]
+            }
+        }
+        lappend cases [list $::launchRoot {resume --last --all} list ""]
+        lappend cases [list $::launchRoot {--yolo} fresh $::launchRoot]
+        lappend cases [list $::launchRoot [list --cd $::explicitRoot] explicit $::explicitRoot]
+        foreach case $cases {
+            lassign $case directory arguments mode ::probeScope
+            cd $directory
+            set ::probeList [expr {$mode eq "list"}]
+            set ::probeExplicit [expr {$mode eq "explicit"}]
+            set ::probeRoot [expr {$::probeExplicit ? $::explicitRoot : $directory}]
+            set ::probeLimit [expr {"--last" in $arguments ? 1 : 25}]
             set ::probePhase starting
             set ::probeFailure ""
             set ::probeTail ""
@@ -1018,16 +1290,21 @@ proc cwd_probes {} {
             set ::probeDone 0
             set ::probeRequests 0
             set ::probeBytes 0
-            set arguments {--yolo}
-            if {$::probeExplicit} { set arguments [list --cd $::explicitRoot] }
-            set timer [after 8000 {
+            set ::probeScopeSeen 0
+            set ::pickerFiltered 0
+            set ::pickerStage initial
+            namespace eval ::screen {
+                set lines [lrepeat 36 $blank]
+                set x 0; set y 0; set saved {0 0}; set pending ""; set synchronized 0; set frames 0
+            }
+            set timer [after [expr {$::probeList ? 2000 : 8000}] {
                 set ::probeFailure "native session lifecycle was incomplete"
                 switch -- $::probePhase {
                     fresh - ready - opening {
                         set ::probeFailure "native never entered interactive mode"
                     }
                     picker - reconnecting { set ::probeFailure "native exit timeout awaiting thread resume" }
-                    picked - restored - finishing - closing {
+                    picked - restored - finishing - scope-opening - scope-picker - scope-returning - closing {
                         set ::probeFailure "native never entered interactive mode after rendering history"
                     }
                     rejected - done { set ::probeFailure "native exit timeout awaiting native exit" }
@@ -1046,13 +1323,26 @@ proc cwd_probes {} {
                 if {!$::probeDone} { vwait ::probeDone }
                 expect_background -i $::probeSpawn
                 check {$::probeFailure eq ""} $::probeFailure
-                check {$::probePhase eq ($::probeExplicit ? "rejected" : "done")} "native session lifecycle was incomplete"
-                set status [wait -i $::probeSpawn]
-                set child ""
-                check {[lindex $status 2] == 0 && [lindex $status 3] == $::probeExplicit} "native normal exit status changed"
+                if {$::probeList} {
+                    check {$::probePhase eq "scoped"} "native session lifecycle was incomplete"
+                } else {
+                    check {$::probePhase eq ($::probeExplicit ? "rejected" : "done")} "native session lifecycle was incomplete"
+                    check {$::probeExplicit || $::probeScopeSeen} "native session lifecycle was incomplete"
+                    set status [wait -i $::probeSpawn]
+                    set child ""
+                    check {[lindex $status 2] == 0 && [lindex $status 3] == $::probeExplicit} "native normal exit status changed"
+                }
             } finally {
                 after cancel $timer
                 expect_background -i $::probeSpawn
+                if {$child ne "" && $::probeList && $::probePhase eq "scoped"} {
+                    # Quit only this fixture-owned native picker after observing
+                    # its scope. Keep forced cleanup as a bounded fallback.
+                    catch {native_input "\003"}
+                    set stopped 0
+                    catch {expect -i $::probeSpawn -timeout 1 eof { set stopped 1 }}
+                    if {$stopped} { catch {wait -i $::probeSpawn}; set child "" }
+                }
                 if {$child ne ""} {
                     catch {exec kill -TERM $child}
                     catch {expect -i $::probeSpawn -timeout 1 eof}
@@ -1060,10 +1350,12 @@ proc cwd_probes {} {
                     catch {wait -i $::probeSpawn}
                 }
                 catch {close -i $::probeSpawn}
+                foreach socket [dict keys $::peers] { catch {close $socket} }
+                set ::peers {}
             }
         }
     } finally {
-        cd $directory
+        cd $originalDirectory
         array unset ::env *
         array set ::env $environment
         rename native_input {}
@@ -1074,6 +1366,9 @@ proc cwd_probes {} {
         set ::connections 0
         set ::selectedId $::threadId
         set ::pickerStage initial
+        set ::pickerFiltered 0
+        set ::pickerScoped 0
+        set ::pickerAll 0
         set ::pickerSearches 0
         set ::nativeHandler connection
         namespace eval ::screen {
@@ -1088,7 +1383,9 @@ fconfigure stdout -buffering line -encoding utf-8 -translation lf
 set listener [socket -server accept -myaddr 127.0.0.1 0]
 set endpoint ws://127.0.0.1:[lindex [fconfigure $listener -sockname] 2]/
 set nativeHandler connection
-after 20000 {bgerror "native exit characterization timed out"}
+# Leave time for a phase-specific failure receipt before the driver's 90-second
+# bound. This watchdog grants no readiness or action, only a failing result.
+after 85000 native_timeout
 if {$wrapped && [catch {cwd_probes} message]} { bgerror $message }
 fileevent stdin readable read_control
 control launch endpoint [js $endpoint] token [js $token] session [js $threadId]
