@@ -26,8 +26,11 @@ documentation in English.
   `auto_continue_after_stop`. Keep the same exponential backoff for these
   follow-ups. Handle each distinct failure at most once; never replay partial
   work. Error notifications, reconnect banners and elapsed time grant no action;
-  proxy/TUI disconnection still cancels recovery. Deploy source changes only in
-  new wrapper processes; never intervene in an existing live session.
+  proxy/TUI disconnection still cancels recovery, except that
+  `auto_continue_after_stop` may adopt the single verified daemon-recovery
+  successor of a running owned turn through the reattached TUI's resume.
+  Deploy source changes only in new wrapper processes; never intervene in an
+  existing live session.
 - Use the public tDOM 0.9.3+ API for strict typed JSON decoding, rejecting
   duplicate decoded member names and deleting temporary DOMs. Keep Tcllib for
   WebSocket framing, Huddle containers and JSON writing. Avoid frameworks,

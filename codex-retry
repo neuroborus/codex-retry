@@ -69,6 +69,7 @@ namespace eval automatic {
     variable ids {}
     variable selection {}
     variable live {}
+    variable handoff {}
 }
 
 proc automatic::is {object type args} {
@@ -546,7 +547,8 @@ proc goal::client {object {manual 1}} {
             [field $pending method] ne "thread/goal/set" && ![dict exists $::retry::usedIds $id]} {
             set pending [dict create rpcId $id method $method threadId $thread \
                 idle [expr {$::retry::current eq "" && $::automatic::current eq "" && \
-                    ![dict exists $::automatic::live $thread]}]]
+                    ![dict exists $::automatic::live $thread] && \
+                    [field $::automatic::handoff threadId] ne $thread}]]
         }
         return 0
     }
@@ -707,13 +709,14 @@ proc automatic::owns_retry {} {
         [field $current threadId] eq [field $::retry::current threadId]}
 }
 proc automatic::cancel {} {
-    variable current; variable timer
+    variable current; variable timer; variable handoff
     # Invalidating an automatic continuation must also prevent its running or
     # backoff turn from re-arming through the overload engine.
     if {[owns_retry]} { retry::reset }
     after cancel $timer
     set timer ""
     set current {}
+    set handoff {}
 }
 proc automatic::stop {message} {
     variable current
@@ -734,7 +737,7 @@ proc retry::next_id {} {
 }
 
 proc automatic::client {object} {
-    variable flags; variable current; variable configWarning; variable live
+    variable flags; variable current; variable configWarning; variable live; variable handoff
     set method [text $object method]
     if {$method eq "initialized" && $configWarning ne ""} {
         warn $configWarning
@@ -752,7 +755,17 @@ proc automatic::client {object} {
     # All remaining thread/turn commands can mutate the task or its selection.
     set busy [expr {($current ne "" && [field $current phase] eq "running") || [dict exists $live $thread]}]
     set previous [field $current turnId]
+    # Only the reattached TUI's correlated resume of the handed-off thread keeps it.
+    set resumed {}
+    if {$handoff ne "" && $method eq "thread/resume" && $::transport::reattaching && \
+        [dict get $handoff rpcId] eq "" && [huddle exists $object id] && \
+        ![dict exists $::retry::usedIds [json_dump [huddle get $object id]]] && \
+        [field $::recovery::pending rpcId] eq [json_dump [huddle get $object id]] && \
+        [field $::recovery::pending expected] eq [dict get $handoff threadId]} {
+        set resumed [dict replace $handoff rpcId [field $::recovery::pending rpcId]]
+    }
     cancel
+    if {$resumed ne ""} { set handoff $resumed }
     if {$method ne "turn/start" || $busy || ![is $object dict params] || \
         $thread eq "" || ![huddle exists $object id] || \
         [huddle type $object id] ni {string number} || \
@@ -790,6 +803,73 @@ proc automatic::unechoed {} {
     return 0
 }
 
+# Daemon recovery may continue owned running work after loss. Keep only its
+# identity for one reattach connection; adoption never replays input.
+proc automatic::detach {} {
+    variable flags; variable current; variable handoff
+    set handoff {}
+    if {[dict get $flags auto_continue_after_stop] && [field $current rpcId] ne "" && \
+        [field $current accepted] eq "1" && [field $current phase] eq "running" && \
+        [field $current done] eq "0" && ![dict exists $current terminal] && ![unechoed]} {
+        set handoff [dict create threadId [dict get $current threadId] turnId [dict get $current turnId] \
+            request [dict get $current request] rpcId "" replied 0]
+    }
+}
+# A successor is a fresh running turn rooted in the handed-off turn, without user input.
+proc automatic::successor {turn} {
+    variable handoff
+    set root [dict get $handoff turnId]
+    if {![is $turn dict] || [text $turn id] in [list "" $root] || [text $turn status] ne "inProgress" || \
+        [text $turn rootTurnId] ne $root || ![is $turn list items] || \
+        [dict exists $::retry::finished [list [dict get $handoff threadId] [text $turn id]]]} { return 0 }
+    set items [huddle get $turn items]
+    for {set i 0} {$i < [huddle llength $items]} {incr i} {
+        set item [huddle get $items $i]
+        if {![is $item dict] || [text $item type] in {"" userMessage}} { return 0 }
+    }
+    return 1
+}
+proc automatic::adopt {turn} {
+    variable handoff; variable current; variable live
+    set thread [dict get $handoff threadId]
+    set current [dict create request [dict get $handoff request] rpcId "" threadId $thread \
+        turnId [text $turn id] previous [dict get $handoff turnId] early "" userId "" \
+        phase running accepted 1 generated 0 done 0 progress 1]
+    dict set live $thread [text $turn id]
+    set handoff {}
+}
+# Every copy in both views of the reattach resume reply must agree on one successor.
+proc automatic::resumed {rpc {result ""}} {
+    variable handoff
+    if {$handoff eq "" || [dict get $handoff rpcId] ne $rpc} { return }
+    if {$result eq ""} { cancel; return }
+    set rows {}
+    foreach path {{thread turns} {initialTurnsPage data}} {
+        if {![is $result list {*}$path]} { continue }
+        set turns [huddle get $result {*}$path]
+        for {set i 0} {$i < [huddle llength $turns]} {incr i} { lappend rows [huddle get $turns $i] }
+    }
+    set active {}
+    foreach row $rows {
+        set id [text $row id]
+        if {$id eq [dict get $handoff turnId] && [text $row status] in {completed failed}} { cancel; return }
+        # Stale events cannot revive any turn this snapshot reports finished.
+        if {$id ne "" && [text $row status] in {completed failed interrupted}} {
+            dict set ::retry::finished [list [dict get $handoff threadId] $id] 1
+        }
+        if {[text $row status] eq "inProgress"} { dict set active $id 1 }
+    }
+    if {[dict size $active] == 0} { dict set handoff replied 1; return }
+    if {[dict size $active] > 1} { cancel; return }
+    set candidate ""
+    foreach row $rows {
+        if {[text $row id] ne [lindex [dict keys $active] 0]} { continue }
+        if {![successor $row]} { cancel; return }
+        set candidate $row
+    }
+    adopt $candidate
+}
+
 # A transient-failure replay belongs to the same manually initiated chain.
 proc automatic::replay {request previous} {
     variable current
@@ -818,6 +898,8 @@ proc automatic::user_item {item} {
         dict set current echoed $client $id
         return
     }
+    # An adopted turn has no submitted input of its own to echo.
+    if {[field $current rpcId] eq ""} { goal::steering; cancel; return }
     if {$id eq "" || ![is $item list content] || $id in [dict values [field $current echoed]] || \
         ![huddle equal [retry::user_input [huddle get $params input]] \
             [retry::user_input [huddle get $item content]]]} { goal::steering; cancel; return }
@@ -888,8 +970,16 @@ proc automatic::completed {turn} {
     queue $phase
 }
 
+# Same-thread changes that invalidate owned work, except accounted goal metadata.
+proc automatic::invalidates {method goalMetadata} {
+    expr {$method in {thread/closed thread/archived thread/deleted thread/reverted
+        thread/settings/updated thread/queue/changed thread/goal/updated thread/goal/cleared
+        thread/environment/connected thread/environment/disconnected model/rerouted} && \
+        !($method eq "thread/goal/updated" && $goalMetadata)}
+}
+
 proc automatic::server {object {goalMetadata 0}} {
-    variable current; variable ids; variable flags; variable live
+    variable current; variable ids; variable flags; variable live; variable handoff
     set method [text $object method]
     set thread [text $object params threadId]
     set turn [text $object params turn id]
@@ -933,6 +1023,22 @@ proc automatic::server {object {goalMetadata 0}} {
     set response [expr {![huddle exists $object method] && $id ne ""}]
     set visible [expr {$method ne "" || ![dict exists $ids $id]}]
     if {$response && $id eq [field $::retry::current rpcId]} { goal::reconcile $object }
+    if {$handoff ne ""} {
+        # Events never adopt before the reattach reply, but conflicts drop the handoff at once.
+        set root [dict get $handoff turnId]
+        set same [expr {$thread eq [dict get $handoff threadId]}]
+        if {$method in {account/updated account/gatewayOAuth/changed} || ($same && \
+            ([invalidates $method $goalMetadata] || ($progress && [text $object params turnId] ne $root) || \
+             ($method in {item/started item/completed} && [text $object params item type] eq "userMessage") || \
+             ($method eq "turn/completed" && \
+              ($turn ne $root || [text $object params turn status] ne "interrupted")) || \
+             ($method eq "turn/started" && \
+              (![is $object dict params turn] || ![successor [huddle get $object params turn]]))))} {
+            cancel
+        } elseif {$same && $method eq "turn/started" && [dict get $handoff replied]} {
+            adopt [huddle get $object params turn]
+        }
+    }
     if {$current eq ""} { return $visible }
     if {$method eq "" && $id ne "" && $id eq [field $current opId]} {
         if {!$response || [huddle exists $object error] || ![is $object dict result]} {
@@ -988,10 +1094,7 @@ proc automatic::server {object {goalMetadata 0}} {
         return $visible
     }
     if {[text $object params threadId] ne [field $current threadId]} { return $visible }
-    if {$method eq "thread/goal/updated" && $goalMetadata} { return $visible }
-    if {$method in {thread/closed thread/archived thread/deleted thread/reverted
-        thread/settings/updated thread/queue/changed thread/goal/updated thread/goal/cleared
-        thread/environment/connected thread/environment/disconnected model/rerouted}} {
+    if {[invalidates $method $goalMetadata]} {
         cancel
         return $visible
     }
@@ -1000,6 +1103,15 @@ proc automatic::server {object {goalMetadata 0}} {
         set turn [huddle get $object params turn]
         set turnId [text $turn id]
         if {$turnId eq ""} { cancel; return $visible }
+        # An adopted turn expects only the interruption of the turn it succeeded
+        # and keeps the root verified at adoption.
+        if {[field $current rpcId] eq "" && $turnId eq [field $current previous]} {
+            if {$method ne "turn/completed" || [text $turn status] ne "interrupted"} { cancel }
+            return $visible
+        }
+        if {[field $current rpcId] eq "" && $turnId eq [field $current turnId] && \
+            ($method eq "turn/started" || [is $turn string rootTurnId]) && \
+            [text $turn rootTurnId] ne [field $current previous]} { cancel; return $visible }
         if {$turnId ne [field $current turnId] && $turnId ne [field $current early] && \
             [dict exists $::retry::finished [list [field $current threadId] $turnId]]} { return $visible }
         if {![field $current accepted]} {
@@ -1500,13 +1612,14 @@ proc recovery::server {object message {automaticValid 0}} {
         [json_dump [huddle get $object id]] ne [field $pending rpcId]} { return }
     set expected [field $pending expected]
     set ephemeral [field $pending ephemeral]
+    set rpc [field $pending rpcId]
     set pending {}
     if {[huddle exists $object error] || \
         ![huddle exists $object result thread id] || \
         [huddle type $object result] ne "dict" || [huddle type $object result thread] ne "dict" || \
-        [huddle type $object result thread id] ne "string"} { return }
+        [huddle type $object result thread id] ne "string"} { automatic::resumed $rpc; return }
     set id [huddle get_stripped $object result thread id]
-    if {$id eq "" || ($expected ne "" && $id ne $expected)} { return }
+    if {$id eq "" || ($expected ne "" && $id ne $expected)} { automatic::resumed $rpc; return }
     if {$automaticValid} { automatic::snapshot [huddle get $object result] }
     set ::transport::reattaching 0
     set ::transport::unavailable 0
@@ -1514,6 +1627,7 @@ proc recovery::server {object message {automaticValid 0}} {
         [field $message result thread ephemeral] eq "true"} {
         set target ""
         set yolo 0
+        automatic::resumed $rpc
         return
     }
     # Correlated foreground activation supersedes thread labels, not reserved
@@ -1539,6 +1653,7 @@ proc recovery::server {object message {automaticValid 0}} {
         set ::effectiveCwd [huddle get_stripped $object result cwd]
     }
     if {$automaticValid} { automatic::selected $object $id result }
+    automatic::resumed $rpc [huddle get $object result]
     if {![huddle exists $object result approvalPolicy] || \
         [huddle type $object result approvalPolicy] ne "string" || \
         [huddle get_stripped $object result approvalPolicy] ne "never" || \
@@ -1833,6 +1948,10 @@ proc retry::client {json {manual 1}} {
     set object [automatic::decode $json]
     set message [json_value $object]
     set method [field $message method]
+    # A reused bound activation ID makes its reattach reply ambiguous.
+    if {[huddle exists $object id] && [json_dump [huddle get $object id]] eq [field $::automatic::handoff rpcId]} {
+        automatic::cancel
+    }
     if {$manual && [recovery::helper_client $object]} { return }
     if {$method eq "thread/name/set"} {
         if {[huddle exists $object id]} { dict set usedIds [json_dump [huddle get $object id]] 1 }
@@ -2303,12 +2422,15 @@ proc retry::server {json} {
 proc transport::retire {} {
     # Invalidate callbacks before closing channels, which may dispatch EOF again.
     set ::transport::generation [incr ::transport::sequence]
+    # A handoff survives only until its reattach resume binds it to a connection.
+    set handoff $::automatic::handoff
     automatic::cancel
     retry::reset
     goal::forget 1
     foreach name {usedIds internal finished} { set ::retry::$name {} }
     foreach name {ids selection live} { set ::automatic::$name {} }
     foreach name {pending seen deleted helpers helperRequests} { set ::recovery::$name {} }
+    if {[field $handoff rpcId] eq ""} { set ::automatic::handoff $handoff }
     foreach name {client backend} {
         if {[info exists ::$name]} {
             set $name [set ::$name]
@@ -2331,6 +2453,7 @@ proc transport::lost {message} {
     }
     set ::transport::reattaching 1
     set ::transport::unavailable 1
+    automatic::detach
     retire
     diagnostics::retain "codex-retry: $message; waiting for native TUI reconnection\n"
 }
@@ -2444,17 +2567,20 @@ proc auxiliary::event {ticket socket type message} {
                 # promotes its already initialized bridge to the primary role.
                 set object [automatic::decode $message]
                 if {![info exists ::client] && ![info exists ::backend]} {
-                    if {[huddle exists $object id]} {
+                    set activation [expr {[automatic::text $object method] in {thread/start thread/resume thread/fork}}]
+                    # Earlier picker IDs stay used; the primary client records the activation ID.
+                    if {!$activation && [huddle exists $object id]} {
                         dict set ids($socket) [json_dump [huddle get $object id]] 1
                     }
-                    if {[automatic::text $object method] in {thread/start thread/resume thread/fork}} {
+                    if {$activation} {
                         if {![huddle exists $object id] || [huddle type $object id] ni {number string} || \
                             ![automatic::is $object dict params]} { error "invalid thread activation" }
                         set ::client $socket
                         set ::backend $clients($socket)
                         set ::transport::generation $ticket
-                        set ::retry::usedIds $ids($socket)
-                        unset ids($socket)
+                        set ::retry::usedIds {}
+                        if {[info exists ids($socket)]} { set ::retry::usedIds $ids($socket) }
+                        unset -nocomplain ids($socket)
                         unset backends($::backend) clients($socket) tickets($socket)
                         connection $socket text $message $ticket $object
                         return

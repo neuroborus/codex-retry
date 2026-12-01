@@ -366,7 +366,10 @@ Native internal retries run first. Error notifications, either value of
 `willRetry`, reconnect banners, retry counts and elapsed time never authorize
 wrapper work. A running turn or native retry that later succeeds needs no
 follow-up. This model-stream recovery does not change the proxy/TUI disconnect
-contract: losing that connection still cancels pending work.
+contract: losing that connection still cancels pending work. With
+`auto_continue_after_stop`, the daemon-recovery successor (`rootTurnId`) of a
+running owned turn can still be adopted, once and only through the reattached
+TUI's accepted resume of that thread.
 
 Before observable progress, recovery reuses the original input and settings with
 a fresh request ID, even when both recovery flags are false. This starts
@@ -532,8 +535,9 @@ redemption.
 
 `auto_continue_after_stop` handles the confirmed native content stop represented
 by `cyberPolicy` in CLI 0.163.0 and qualified overload/transport failures after
-observable progress. It requires this client's acknowledged `turn/start` and a matching
-`turn/completed` with `status: "failed"` and either the exact string
+observable progress. It requires this client's acknowledged `turn/start`, or
+the adopted daemon-recovery successor of that running turn after a lost
+connection, and a matching `turn/completed` with `status: "failed"` and either the exact string
 `error.codexErrorInfo: "cyberPolicy"` or the typed transport/overload mapping above.
 This client's verified steering of that running turn keeps eligibility: a
 `turn/steer` with the tracked `expectedTurnId`, or a `turn/start` into that turn,
@@ -570,8 +574,14 @@ Metadata reads preserve recovery eligibility without changing the selected threa
 Manual turn/thread changes other than that verified steering, settings or goal
 changes, conflicting same-thread activity, account changes and disconnection
 cancel pending recovery, including overload/transport retries of its automatic
-continuation. Late progress, including new or changed
-work in repeated terminal snapshots, also cancels queued recovery.
+continuation. Adoption after disconnection requires the reattach resume reply,
+or a later `turn/started`, to show a single consistent successor rooted in the
+owned turn. The owned turn's expected `interrupted` completion preserves the
+handoff, and metadata reads keep it as before. The owned turn reaching
+`completed` or `failed` drops it, as do unechoed steering, user input,
+conflicting same-thread activity or invalidations, manual requests, account
+changes, rejected resumes and a second loss. Late progress, including new or
+changed work in repeated terminal snapshots, also cancels queued recovery.
 Native warnings appear through the typed warning notification; if delivery is
 unavailable, the existing bounded diagnostics show them after the TUI releases
 the terminal.

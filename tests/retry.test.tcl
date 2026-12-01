@@ -5463,6 +5463,178 @@ completed foreign-live
 check {[dict size $timers] == 0} "reattachment adopted a pre-existing running turn"
 transport::retire
 
+# Daemon recovery may continue owned running work after loss, adopted only
+# through the reattached TUI's resume of that thread and never replaying input.
+set availability [list $transport::reattaching $transport::unavailable $recovery::target $recovery::lastTarget]
+proc handoff_begin {{reset 0} {follow 1} {setup ""}} {
+    lassign $::availability ::transport::reattaching ::transport::unavailable
+    auto_begin $reset $follow
+    uplevel #0 $setup
+    transport::lost {shared app-server proxy disconnected}
+    set ::successorTurn successor-$::autoSequence
+}
+proc handoff_request {{thread t1} {read 0}} {
+    set ::resumeId [json::write string reattach-[incr ::autoSequence]]
+    if {$read} { retry::client [format {{"id":%s,"method":"thread/read","params":{"threadId":"t1"}}} $::resumeId] }
+    set request [format {{"id":%s,"method":"thread/resume","params":{"threadId":"%s"}}} $::resumeId $thread]
+    recovery::client $request
+    retry::client $request
+}
+proc handoff_reply {turns {page null} {thread t1} {ephemeral false}} {
+    retry::server [format {{"id":%s,"result":{"thread":{"id":"%s","status":{"type":"active","activeFlags":[]},"turns":%s,"ephemeral":%s},"model":"fixture-model","modelProvider":"openai","initialTurnsPage":%s}}} $::resumeId $thread $turns $ephemeral $page]
+}
+proc successor_turn {{root ""} {items {[]}} {id ""}} {
+    if {$root eq ""} { set root $::autoTurn }
+    if {$id eq ""} { set id $::successorTurn }
+    format {{"id":"%s","status":"inProgress","rootTurnId":"%s","items":%s}} $id $root $items
+}
+proc successor_started {{root ""} {thread t1} {id ""}} {
+    retry::server [format {{"method":"turn/started","params":{"threadId":"%s","turn":%s}}} $thread [successor_turn $root {[]} $id]]
+}
+handoff_begin
+handoff_request
+handoff_reply [format {[{"id":"%s","status":"interrupted","items":[]},%s]} $autoTurn [successor_turn]]
+completed $successorTurn failed cyberPolicy
+check {[dict size $timers] == 1 && $sent eq ""} "owned daemon-recovery successor lost continuation eligibility"
+fire
+auto_followup
+check {[llength $sent] == 1} "adopted successor sent more than one follow-up"
+foreach late {"" completed failed} {
+    handoff_begin
+    handoff_request
+    handoff_reply {[]}
+    successor_started
+    completed $autoTurn interrupted
+    if {$late ne ""} { completed $autoTurn $late }
+    completed $successorTurn failed cyberPolicy
+    if {$late eq ""} {
+        fire
+        auto_followup
+        check {[llength $sent] == 1} "successor started after the reply did not send exactly one follow-up"
+    } else {
+        check {$automatic::current eq "" && [dict size $timers] == 0 && $sent eq ""} "owned turn $late after its interruption kept the successor eligible"
+    }
+}
+foreach case {root self thread elsewhere ephemeral reused rebound request settings compacted completed
+    failed finished unrooted pending foreign live disagree mixed malformed early user echo rerooted unechoed second flags} {
+    set code cyberPolicy
+    set thread t1
+    switch -- $case {
+        unechoed { handoff_begin 0 1 {own_steer $autoTurn} }
+        flags { handoff_begin 1 0; set code usageLimitExceeded }
+        default { handoff_begin }
+    }
+    handoff_request [expr {$case eq "thread" ? "t2" : "t1"}] [expr {$case eq "reused"}]
+    switch -- $case {
+        root { handoff_reply [format {[%s]} [successor_turn other-root]] }
+        self { handoff_reply [format {[%s]} [successor_turn "" {[]} $autoTurn]]; set successorTurn $autoTurn }
+        thread { handoff_reply [format {[%s]} [successor_turn]] {null} t2; set thread t2 }
+        elsewhere { handoff_reply {[]}; successor_started "" t2; set thread t2 }
+        ephemeral { handoff_reply [format {[%s]} [successor_turn]] null t1 true }
+        reused - rebound {
+            if {$case eq "rebound"} {
+                retry::client [format {{"id":%s,"method":"thread/read","params":{"threadId":"t1"}}} $resumeId]
+            }
+            handoff_reply [format {[%s]} [successor_turn]]
+            retry::server [format {{"id":%s,"error":{"code":-1,"message":"rejected resume"}}} $resumeId]
+        }
+        request {
+            handoff_reply {[]}
+            retry::client {{"id":"handoff-settings","method":"thread/settings/update","params":{"threadId":"t1","effort":"low"}}}
+            successor_started
+        }
+        settings {
+            handoff_reply {[]}
+            retry::server {{"method":"thread/settings/updated","params":{"threadId":"t1","threadSettings":{}}}}
+            successor_started
+        }
+        compacted {
+            handoff_reply {[]}
+            retry::server {{"method":"thread/compacted","params":{"threadId":"t1"}}}
+            successor_started
+        }
+        completed - failed {
+            handoff_reply [format {[{"id":"%s","status":"%s","items":[]},%s]} $autoTurn $case [successor_turn]]
+        }
+        finished - unrooted {
+            set row [::huddle::json2huddle [successor_turn]]
+            huddle set row status [huddle string failed]
+            if {$case eq "unrooted"} { huddle set row rootTurnId [huddle null] }
+            handoff_reply [format {[%s]} [json_dump $row]]
+            successor_started
+        }
+        pending {
+            completed $autoTurn failed
+            handoff_reply [format {[%s]} [successor_turn]]
+        }
+        foreign { started foreign-$autoSequence; handoff_reply {[]}; successor_started }
+        live { handoff_reply [format {[%s,{"id":"other-live","status":"inProgress","items":[]}]} [successor_turn]] }
+        disagree { handoff_reply [format {[%s]} [successor_turn]] [format {{"data":[%s]}} [successor_turn other-root]] }
+        mixed {
+            handoff_reply [format {[%s]} [successor_turn]] [format {{"data":[%s]}} [successor_turn "" [json::write array $userItem]]]
+        }
+        malformed { handoff_reply [format {[%s]} [successor_turn "" {[{"id":"untyped"}]}]] }
+        early { successor_started; handoff_reply {[]} }
+        user { handoff_reply [format {[%s]} [successor_turn "" [json::write array $userItem]]] }
+        echo { handoff_reply [format {[%s]} [successor_turn]]; user_event item/completed {} $successorTurn }
+        rerooted { handoff_reply [format {[%s]} [successor_turn]]; successor_started other-root }
+        second {
+            handoff_reply [format {[%s]} [successor_turn]]
+            transport::lost {shared app-server proxy disconnected}
+            handoff_request
+            handoff_reply [format {[%s]} [successor_turn $successorTurn {[]} next-$autoSequence]]
+            set successorTurn next-$autoSequence
+        }
+    }
+    completed $successorTurn failed $code {[]} $thread
+    check {$automatic::current eq "" && [dict size $timers] == 0 && $sent eq ""} "unverified daemon-recovery successor ($case) was adopted"
+}
+handoff_begin
+handoff_request
+goal_read_request_fixture
+handoff_reply {[]}
+successor_started
+completed $successorTurn failed cyberPolicy
+fire
+auto_followup
+check {[llength $sent] == 1} "a pending metadata read dropped the daemon-recovery handoff"
+handoff_begin
+set ticket [incr transport::sequence]
+set auxiliary::clients(handoff-picker) handoff-bridge
+set auxiliary::backends(handoff-bridge) handoff-picker
+set auxiliary::tickets(handoff-picker) $ticket
+auxiliary::event $ticket handoff-picker text {{"id":"handoff-list","method":"thread/list","params":{}}}
+set resumeId {"handoff-promoted"}
+auxiliary::event $ticket handoff-picker text [format {{"id":%s,"method":"thread/resume","params":{"threadId":"t1"}}} $resumeId]
+handoff_reply [format {[%s]} [successor_turn]]
+completed $successorTurn failed cyberPolicy
+fire
+auto_followup
+check {$client eq "handoff-picker" && [llength $sent] == 2} "picker-promoted reattachment lost the daemon-recovery handoff"
+transport::retire
+handoff_begin
+handoff_request
+handoff_reply {[]}
+user_event item/started {{"type":"commandExecution","id":"unannounced-tool"}} unannounced-$autoSequence
+successor_started
+completed $successorTurn failed cyberPolicy
+check {$automatic::current eq "" && [dict size $timers] == 0 && $sent eq ""} "unannounced same-thread work allowed adoption"
+handoff_begin
+handoff_request
+handoff_reply {[]}
+successor_started
+successor_started
+completed $successorTurn failed cyberPolicy
+completed $successorTurn failed cyberPolicy
+fire
+completed $successorTurn failed cyberPolicy
+check {[llength $sent] == 1 && [dict size $timers] == 0} "duplicate successor events repeated the follow-up"
+auto_followup
+automatic::cancel
+retry::reset
+lassign $availability transport::reattaching transport::unavailable recovery::target recovery::lastTarget
+set automatic::flags {auto_reset_limit 0 auto_continue_after_stop 0}
+
 # Promoted picker activations and later primary reconnects share the cwd filter.
 proc routed_scope {root} {
     set json [json::write object id [json::write string scope-list] \
