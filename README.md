@@ -234,11 +234,14 @@ codex-retry resume 01900000-0000-7000-8000-000000000001 --yolo
 The command uses the installed launcher when available, otherwise its absolute
 path, with shell quoting so it also works outside this checkout. Explicit launch
 YOLO is retained only while confirmed permissions still apply; manual permission
-changes stop it from being carried forward. The session comes from correlated
-successful App Server replies, never terminal text or saved history. If activation
-fails or no resumable session is confirmed, the command opens the `resume` picker
-instead of inventing a session ID. You can also open that picker yourself with
-`codex-retry resume` (or the absolute launcher path shown at exit).
+changes stop it from being carried forward. The session ID comes only from a
+correlated successful App Server reply, never terminal text or saved history. If
+later activity makes the current selection ambiguous, a recognized native exit
+footer that names exactly the last verified session, unless it was archived or
+deleted, keeps that ID; this fallback omits `--yolo`. Otherwise the command opens
+the `resume` picker instead of inventing a session ID. You can also open that
+picker yourself with `codex-retry resume` (or the absolute launcher path shown
+at exit).
 
 `CODEX_RETRY_TOKEN` names a temporary environment variable available to the child
 TUI, not a token value to paste into the command. It is not exported back to

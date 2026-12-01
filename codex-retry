@@ -1161,6 +1161,7 @@ proc automatic::advance {} {
 # Recovery outlives retry cancellation, disconnection and backend cleanup.
 namespace eval recovery {
     variable target ""
+    variable lastTarget ""
     variable pending {}
     variable deleted {}
     variable seen {}
@@ -1371,6 +1372,7 @@ proc recovery::helper_server {object} {
 
 proc recovery::client {json {object ""}} {
     variable target; variable pending; variable deleted; variable seen; variable yolo
+    variable lastTarget
     if {$object eq ""} { set object [automatic::decode $json] }
     if {[helper_client $object]} { return }
     if {[huddle type $object] ne "dict" || ![huddle exists $object method] || \
@@ -1409,6 +1411,7 @@ proc recovery::client {json {object ""}} {
         set id [field $params threadId]
         dict set deleted $id 1
         if {$target eq $id} { set target "" }
+        if {$lastTarget eq $id} { set lastTarget "" }
     }
     if {[string match "turn/*" $method] && \
         [field $params threadId] ne "" && [field $params threadId] ne $target} {
@@ -1429,7 +1432,7 @@ proc recovery::client {json {object ""}} {
 # Automatic selection and activity snapshots require strict envelope validation.
 proc recovery::server {object message {automaticValid 0}} {
     variable target; variable pending; variable deleted; variable yolo
-    variable helpers; variable helperRequests
+    variable helpers; variable helperRequests; variable lastTarget
     if {[field $message method] eq "thread/settings/updated" && \
         [field $message params threadId] eq $target} {
         if {[automatic::text $object method] ne "thread/settings/updated" ||
@@ -1450,6 +1453,7 @@ proc recovery::server {object message {automaticValid 0}} {
         set id [field $message params threadId]
         dict set deleted $id 1
         if {$target eq $id} { set target "" }
+        if {$lastTarget eq $id} { set lastTarget "" }
     }
     if {[huddle exists $object method] || ![huddle exists $object id] || \
         [json_dump [huddle get $object id]] ne [field $pending rpcId]} { return }
@@ -1486,6 +1490,9 @@ proc recovery::server {object message {automaticValid 0}} {
         }
     }
     set target $id
+    # Keep one verified ID for exit advice even if later activity makes the
+    # current selection ambiguous. It never grants retry or permission authority.
+    set lastTarget $id
     # Only this newest acknowledged foreground activation may move picker scope.
     if {[automatic::text $object result cwd] ne ""} {
         set ::effectiveCwd [huddle get_stripped $object result cwd]
@@ -1516,20 +1523,23 @@ proc shell_quote {value} {
     return "'[string map [list ' {'\''}] $value]'"
 }
 
-proc recovery::advice {} {
+proc recovery::advice {{corroboratedTarget ""}} {
     variable target; variable yolo
+    set session $target
+    if {$session eq ""} { set session $corroboratedTarget }
+    set carryYolo [expr {$yolo && $target ne ""}]
     set arguments [list [invocation] resume]
-    if {[string match -* $target]} {
-        if {$yolo} { lappend arguments --yolo }
-        lappend arguments -- $target
+    if {[string match -* $session]} {
+        if {$carryYolo} { lappend arguments --yolo }
+        lappend arguments -- $session
     } else {
-        if {$target ne ""} { lappend arguments $target }
-        if {$yolo && $target ne ""} { lappend arguments --yolo }
+        if {$session ne ""} { lappend arguments $session }
+        if {$carryYolo} { lappend arguments --yolo }
     }
     set quoted {}
     foreach argument $arguments { lappend quoted [shell_quote $argument] }
     set heading "To resume this session, run:"
-    if {$target eq ""} { set heading "To choose a saved session, run:" }
+    if {$session eq ""} { set heading "To choose a saved session, run:" }
     return "$heading\n  [join $quoted { }]\n"
 }
 
@@ -1647,7 +1657,11 @@ proc presentation::finish {} {
         foreach index $remove {
             lset lines $index [join [regexp -all -inline {\x1b\[[0-?]*[ -/]*[@-~]} [lindex $lines $index]] ""]
         }
-        lset lines $disconnect "[lindex $lines $disconnect][encoding convertto utf-8 [string map [list \n \r\n] [recovery::advice]]]"
+        # The footer must name the verified ID as its only bare positional argument.
+        set corroboratedTarget $::recovery::lastTarget
+        if {![regexp {^[a-zA-Z0-9_./:][a-zA-Z0-9_./:-]*$} $corroboratedTarget] || \
+            [lindex $plain $command] ne "$prefix resume $corroboratedTarget"} { set corroboratedTarget "" }
+        lset lines $disconnect "[lindex $lines $disconnect][encoding convertto utf-8 [string map [list \n \r\n] [recovery::advice $corroboratedTarget]]]"
         set replaced 1
     }
     write [join $lines ""]

@@ -4832,6 +4832,46 @@ foreach controls [list "" "\033\]0;\007" "\033\]7501;state=clear\033\\" \
         }
     }
 }
+# Native can still name the last confirmed session after ambiguous activity
+# invalidates the wrapper's current selection. The footer cannot supply a new ID.
+set savedExitSession 01900000-0000-7000-8000-000000000001
+set otherExitSession 01900000-0000-7000-8000-000000000002
+set recovery::yolo 1
+activate 1860 thread/resume $savedExitSession
+activated 1860 $savedExitSession
+recovery::client {{"id":1861,"method":"turn/start","params":{"threadId":"different-thread","input":[]}}}
+check {$recovery::target eq "" && $recovery::yolo} "foreign activity did not invalidate the current selection"
+foreach nativeSession [list $otherExitSession $savedExitSession $savedExitSession] archived {0 0 1} {
+    if {$archived} {
+        retry::server [json::write object method [json::write string thread/archived] \
+            params [json::write object threadId [json::write string $savedExitSession]]]
+    }
+    set presented ""
+    set presentation::replaced 0
+    presentation::feed "${marker}\r\nDisconnected from this task. Any running work continues.\r\nTo reconnect, run:\r\n  $prefix resume $nativeSession\r\n"
+    presentation::finish
+    set launcher [shell_quote [recovery::invocation]]
+    set expected "To choose a saved session, run:\r\n  $launcher resume\r\n"
+    if {$nativeSession eq $savedExitSession && !$archived} {
+        set expected "To resume this session, run:\r\n  $launcher resume $savedExitSession\r\n"
+    }
+    check {$presented eq "$marker\r\n$expected" && $recovery::target eq ""} \
+        "exit advice lost a corroborated session or used an unverified or archived session"
+}
+# Option-shaped, multi-word or shell-quoted IDs are never one bare footer argument.
+foreach unsafeSession [list --last {saved extra} '$savedExitSession'] rpc {1862 1864 1866} {
+    activate $rpc thread/resume $unsafeSession
+    activated $rpc $unsafeSession
+    recovery::client [format {{"id":%d,"method":"turn/start","params":{"threadId":"different-thread","input":[]}}} [incr rpc]]
+    set presented ""
+    set presentation::replaced 0
+    presentation::feed "${marker}\r\nDisconnected from this task. Any running work continues.\r\nTo reconnect, run:\r\n  $prefix resume $unsafeSession\r\n"
+    presentation::finish
+    check {$presented eq "$marker\r\nTo choose a saved session, run:\r\n  $launcher resume\r\n" && \
+        $recovery::target eq ""} "exit advice accepted an option-shaped, multi-word or quoted footer session"
+}
+set recovery::lastTarget ""
+set recovery::yolo 0
 # Forward completed controls and an editor prompt before any input or TUI re-entry.
 set presented ""
 set presentation::buffer ""
