@@ -748,6 +748,7 @@ proc automatic::client {object} {
     if {[string match "account/*" $method]} { cancel }
     if {![string match "turn/*" $method] && ![string match "thread/*" $method] && \
         $method ni {review/start modelProvider/auth/set modelProvider/auth/clear}} { return }
+    if {$method in {turn/steer turn/start} && [steer $object $method $thread]} { return 1 }
     # All remaining thread/turn commands can mutate the task or its selection.
     set busy [expr {($current ne "" && [field $current phase] eq "running") || [dict exists $live $thread]}]
     set previous [field $current turnId]
@@ -760,6 +761,33 @@ proc automatic::client {object} {
     if {[dict exists $::retry::usedIds $id]} { return }
     set current [dict create request $object rpcId $id threadId $thread turnId "" \
         previous $previous early "" userId "" phase running accepted 0 generated 0 done 0]
+}
+# This client's fresh steering of its running tracked turn keeps follow-up eligibility.
+proc automatic::steer {object method thread} {
+    variable current; variable live
+    if {[field $current accepted] ne "1" || [field $current phase] ne "running" || \
+        [field $current done] ne "0" || [dict exists $current terminal] || \
+        ![huddle exists $object id] || [huddle type $object id] ni {string number} || \
+        [dict exists $::retry::usedIds [json_dump [huddle get $object id]]] || \
+        $thread ne [dict get $current threadId] || \
+        ![is $object list params input] || [huddle llength [huddle get $object params input]] == 0} { return 0 }
+    set client [text $object params clientUserMessageId]
+    if {$client eq "" || [dict exists $current steers $client] || \
+        $client eq [text [dict get $current request] params clientUserMessageId]} { return 0 }
+    set turn [dict get $current turnId]
+    if {!(($method eq "turn/steer" && [text $object params expectedTurnId] eq $turn) || \
+          ($method eq "turn/start" && [dict exists $live $thread] && [dict get $live $thread] eq $turn))} { return 0 }
+    dict set current steers $client [retry::user_input [huddle get $object params input]]
+    dict set current progress 1
+    goal::steering
+    return 1
+}
+proc automatic::unechoed {} {
+    variable current
+    foreach client [dict keys [field $current steers]] {
+        if {![dict exists $current echoed $client]} { return 1 }
+    }
+    return 0
 }
 
 # A transient-failure replay belongs to the same manually initiated chain.
@@ -778,7 +806,19 @@ proc automatic::user_item {item} {
     variable current
     set params [huddle get [dict get $current request] params]
     set id [text $item id]
-    if {$id eq "" || ![is $item list content] || \
+    set client [text $item clientId]
+    if {$client ne "" && [dict exists $current steers $client]} {
+        # Each verified steer binds one distinct echo, established only while running.
+        set bound [field $current echoed $client]
+        if {$id eq "" || ![is $item list content] || \
+            ![huddle equal [dict get $current steers $client] [retry::user_input [huddle get $item content]]] || \
+            $id eq [field $current userId] || \
+            ($bound ne $id && ($bound ne "" || $id in [dict values [field $current echoed]] || \
+             [field $current phase] ne "running" || [field $current done]))} { goal::steering; cancel; return }
+        dict set current echoed $client $id
+        return
+    }
+    if {$id eq "" || ![is $item list content] || $id in [dict values [field $current echoed]] || \
         ![huddle equal [retry::user_input [huddle get $params input]] \
             [retry::user_input [huddle get $item content]]]} { goal::steering; cancel; return }
     if {[huddle exists $params clientUserMessageId] && [huddle type $params clientUserMessageId] ne "null" && \
@@ -1124,6 +1164,7 @@ proc automatic::advance {} {
     set timer ""
     if {$current eq "" || ![field $current accepted]} { return }
     if {![goal::ready]} { return }
+    if {[unechoed]} { cancel; return }
     switch -- [dict get $current phase] {
         read_ready { rpc account/rateLimits/read [huddle create] read }
         consume_ready { rpc account/rateLimitResetCredit/consume [dict get $current redemption] consume }
@@ -1804,13 +1845,15 @@ proc retry::client {json {manual 1}} {
     } else { goal::client $object $manual }
     # Canceling an automatic chain may clear current before steering is recorded.
     set prior $current
-    if {$manual && !$goalMetadata} { automatic::client $object }
+    set steered [expr {$manual && !$goalMetadata && [automatic::client $object] eq "1"}]
     if {([string match "account/*" $method] && ![automatic::read_only $method]) || \
         $method in {modelProvider/auth/set modelProvider/auth/clear}} { reset }
     if {$method ne "" && [dict exists $message id]} {
         dict set usedIds [json_dump [huddle get $object id]] 1
     }
     if {$goalMetadata} { return }
+    # Kept steering still blocks replay, but preserves the owned chain's backoff.
+    if {$steered && $current ne "" && [field $current rpcId] eq [field $::automatic::current rpcId]} { progress; return }
     set threadId [field $message params threadId]
     if {$current ne "" && $method ne "" && $threadId ne "" && \
         $threadId ne [field $current threadId] && \

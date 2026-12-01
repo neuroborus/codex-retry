@@ -17,8 +17,10 @@ documentation in English.
   original input and settings; keep one timer with exponential delays from
   5 seconds to 30 minutes across mixed overload/stream failures.
 - Cancel on manual turn/thread changes or disconnection; reset delay on success.
-  Do not infer success or failure from terminal text. Only the explicit,
-  default-false recovery flags may submit a new literal `continue` turn after
+  This client's verified steering of its tracked running turn keeps opt-in
+  eligibility and never enables replay. Do not infer success or failure from
+  terminal text. Only the explicit, default-false recovery flags may submit a
+  new literal `continue` turn after
   verified earned-reset recovery, an acknowledged terminal `cyberPolicy` stop,
   or a qualified completed overload/transport failure after progress via
   `auto_continue_after_stop`. Keep the same exponential backoff for these

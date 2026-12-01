@@ -993,6 +993,109 @@ reply {"manual-steering-foreign"} preexisting-foreign
 completed preexisting-foreign failed cyberPolicy
 check {[dict size $timers] == 0 && $automatic::current eq ""} "steering an existing foreign turn established ownership"
 
+# This client's verified steering keeps opt-in follow-ups and backoff, never replay.
+proc own_steer {turn {method turn/steer} {client ""} {expected ""} {id ""}} {
+    set ::steerId [json::write string own-steer-[incr ::autoSequence]]
+    if {$id ne ""} { set ::steerId $id }
+    if {$client eq ""} { set client steer-client-$::autoSequence }
+    if {$expected eq ""} { set expected $turn }
+    set input [huddle list [huddle create type [huddle string text] text [huddle string {steering fixture input}]]]
+    set params [huddle create threadId [huddle string t1] input $input]
+    set clientId [huddle null]
+    if {$client ne "none"} {
+        set clientId [huddle string $client]
+        huddle set params clientUserMessageId $clientId
+    }
+    if {$method eq "turn/steer"} { huddle set params expectedTurnId [huddle string $expected] }
+    retry::client [json_dump [huddle create id [::huddle::json2huddle $::steerId] \
+        method [huddle string $method] params $params]]
+    set ::steerItem [json_dump [huddle create type [huddle string userMessage] \
+        id [huddle string steer-user-$::autoSequence] clientId $clientId content $input]]
+}
+foreach method {turn/steer turn/start} {
+    auto_begin 1 1
+    own_steer $autoTurn $method
+    user_event item/completed $steerItem $autoTurn
+    if {$method eq "turn/steer"} {
+        retry::server [format {{"id":%s,"result":{"turnId":"%s"}}} $steerId $autoTurn]
+    } else { reply $steerId $autoTurn }
+    completed $autoTurn failed cyberPolicy
+    check {[dict size $timers] == 1 && $sent eq ""} "own $method steering lost continuation eligibility"
+    fire
+    auto_followup
+    check {[llength $sent] == 1} "own $method steering sent more than one follow-up"
+}
+foreach chain {replay continuation} {
+    auto_begin [expr {$chain eq "continuation"}] 1
+    set turn steered-$chain-$autoSequence
+    if {$chain eq "replay"} {
+        completed $autoTurn failed serverOverloaded
+        fire
+        check {[llength $sent] == 1 && [huddle equal [huddle get [::huddle::json2huddle [lindex $sent end]] params] \
+            [huddle get $autoRequest params]]} "pre-progress overload did not replay the original input"
+        set id [json_dump [huddle get [::huddle::json2huddle [lindex $sent end]] id]]
+    } else {
+        user_event item/started {{"type":"commandExecution","id":"applied-tool"}} $autoTurn
+        completed $autoTurn failed serverOverloaded
+        fire
+        set id [auto_followup]
+    }
+    reply $id $turn
+    started $turn
+    own_steer $turn
+    user_event item/completed $steerItem $turn
+    completed $turn failed serverOverloaded
+    check {[dict size $timers] == 1 && [lindex $delays end] == 10000 && [llength $sent] == 1} "own steering of a $chain lost its backoff"
+    fire
+    check {[llength $sent] == 2} "own steering of a $chain did not send exactly one follow-up"
+    auto_followup
+}
+foreach case {foreign expected client rpc start echo original terminal late unechoed} {
+    auto_begin 1 1 [expr {$case ne "start"}] [expr {$case eq "start" ? "start-client" : ""}]
+    switch -- $case {
+        foreign {
+            own_steer $autoTurn
+            set item [::huddle::json2huddle $steerItem]
+            huddle set item clientId [huddle string other-client]
+            user_event item/completed [json_dump $item] $autoTurn
+        }
+        expected { own_steer $autoTurn turn/steer "" other-turn }
+        client { own_steer $autoTurn turn/steer none; user_event item/completed $steerItem $autoTurn }
+        rpc { own_steer $autoTurn turn/steer "" "" $autoId }
+        start {
+            reply $autoId $autoTurn
+            started $autoTurn
+            set steering $autoRequest
+            huddle set steering id [huddle string start-steer-$autoSequence]
+            huddle set steering method [huddle string turn/steer]
+            huddle set steering params expectedTurnId [huddle string $autoTurn]
+            retry::client [json_dump $steering]
+            set item [::huddle::json2huddle $userItem]
+            huddle set item clientId [huddle string start-client]
+            user_event item/completed [json_dump $item] $autoTurn
+        }
+        echo - original {
+            if {$case eq "echo"} { user_event item/started {} $autoTurn }
+            own_steer $autoTurn
+            set item [::huddle::json2huddle $steerItem]
+            huddle set item id [huddle string original-user]
+            user_event item/completed [json_dump $item] $autoTurn
+            if {$case eq "original"} { user_event item/completed {} $autoTurn }
+        }
+        terminal { completed $autoTurn failed cyberPolicy; own_steer $autoTurn }
+        late - unechoed { own_steer $autoTurn }
+    }
+    if {$case ne "terminal"} { completed $autoTurn failed cyberPolicy }
+    if {$case eq "late"} { user_event item/completed $steerItem $autoTurn }
+    if {[dict size $timers]} { fire }
+    check {$automatic::current eq "" && [dict size $timers] == 0 && $sent eq ""} "unverified steering ($case) kept continuation eligibility"
+}
+auto_begin 0 0
+own_steer $autoTurn
+user_event item/completed $steerItem $autoTurn
+completed $autoTurn failed serverOverloaded
+check {$automatic::current eq "" && [dict size $timers] == 0 && $sent eq ""} "steering with recovery disabled changed replay"
+
 # Resume snapshots can expose running turns without turn/started delivery,
 # including paginated history or only an active thread status.
 proc auto_resume {source} {

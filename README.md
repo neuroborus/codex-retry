@@ -377,6 +377,9 @@ jitter or an attempt limit. Mixed overload/transport failures retain the same
 accumulated delay. Success or fresh manual work resets it. Duplicate and stale
 events do not schedule extra retries. New submitted input, steering, interruption,
 thread switching, account/auth changes, and disconnection cancel a pending retry.
+Steering that this client submits into its own running turn still blocks
+original-input replay, but it keeps the accumulated backoff and opt-in follow-up
+eligibility (see Optional recovery).
 Native read/unread acknowledgements (`thread/readState/update`) only change inbox
 metadata and preserve pending retries and opt-in recovery, including after tool
 progress. They do not authorize recovery or acknowledge a model request.
@@ -532,6 +535,10 @@ by `cyberPolicy` in CLI 0.163.0 and qualified overload/transport failures after
 observable progress. It requires this client's acknowledged `turn/start` and a matching
 `turn/completed` with `status: "failed"` and either the exact string
 `error.codexErrorInfo: "cyberPolicy"` or the typed transport/overload mapping above.
+This client's verified steering of that running turn keeps eligibility: a
+`turn/steer` with the tracked `expectedTurnId`, or a `turn/start` into that turn,
+sent with fresh request and `clientUserMessageId` IDs, whose own distinct echoed
+item matches before the stop. Unechoed, foreign or late steering still cancels.
 The wrapper forwards the native failure, then submits exactly the plain ASCII
 user text `continue` as one new turn in the same thread. Content stops continue immediately;
 overload/transport follow-ups wait 5, 10, 20 seconds, and so on up to 30 minutes,
@@ -560,9 +567,10 @@ ownership and ordering must be unambiguous.
 Pre-existing active work reported by activation/history snapshots or
 thread-status events cannot be claimed as this client's newly started turn.
 Metadata reads preserve recovery eligibility without changing the selected thread.
-Manual turn/thread, settings or goal changes, conflicting same-thread activity,
-account changes and disconnection cancel pending recovery, including overload/transport
-retries of its automatic continuation. Late progress, including new or changed
+Manual turn/thread changes other than that verified steering, settings or goal
+changes, conflicting same-thread activity, account changes and disconnection
+cancel pending recovery, including overload/transport retries of its automatic
+continuation. Late progress, including new or changed
 work in repeated terminal snapshots, also cancels queued recovery.
 Native warnings appear through the typed warning notification; if delivery is
 unavailable, the existing bounded diagnostics show them after the TUI releases
