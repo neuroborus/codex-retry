@@ -1045,8 +1045,8 @@ proc automatic::server {object {goalMetadata 0}} {
     if {$response && $id eq [field $::retry::current rpcId]} { goal::reconcile $object }
     if {$handoff ne ""} {
         # Events never adopt before the reattach reply, but conflicts drop the handoff at once.
-        # Between that reply and its turns page, one non-root turn may progress;
-        # only the page may then adopt it.
+        # Between that reply and its turns page, one non-root turn may progress
+        # and resuming a thread without a goal emits a goal clear; only the page may then adopt.
         set root [dict get $handoff turnId]
         set same [expr {$thread eq [dict get $handoff threadId]}]
         set tolerated [expr {$progress && $activityTurn ni [list "" $root] && [dict get $handoff replied] && \
@@ -1058,7 +1058,9 @@ proc automatic::server {object {goalMetadata 0}} {
                 resumed $id [huddle get $object result]
             } else { resumed $id }
         } elseif {$method in {account/updated account/gatewayOAuth/changed} || ($same && \
-            ([invalidates $method $goalMetadata] || ($progress && $activityTurn ne $root && !$tolerated) || \
+            (([invalidates $method $goalMetadata] && !($method eq "thread/goal/cleared" && \
+              [dict get $handoff replied] && ![dict exists $handoff paged])) || \
+             ($progress && $activityTurn ne $root && !$tolerated) || \
              ($method in {item/started item/completed} && [text $object params item type] eq "userMessage") || \
              ($method eq "turn/completed" && \
               ($turn ne $root || [text $object params turn status] ne "interrupted")) || \

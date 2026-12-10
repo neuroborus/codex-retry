@@ -5654,9 +5654,11 @@ proc page_rows {{status inProgress} {own interrupted}} {
     format {[%s,%s]} [page_row $::successorTurn $status] [page_row $::autoTurn $own]
 }
 set reasoning {{"type":"reasoning","id":"recovery-reasoning","summary":[],"content":[]}}
+set goalCleared {{"method":"thread/goal/cleared","params":{"threadId":"t1"}}}
 handoff_begin
 handoff_request
 handoff_reply {[]}
+retry::server $goalCleared
 user_event item/started $reasoning $successorTurn
 handoff_page_request
 user_event item/completed $reasoning $successorTurn
@@ -5686,10 +5688,11 @@ foreach first {adopted empty} {
     }
 }
 foreach case {failed thread early error contradictory resumeShape pageShape completed rootFailed live
-    rerooted foreign user untyped finished request reused} {
+    rerooted foreign user untyped finished request reused clearEarly goalUpdated clearLate} {
     handoff_begin
     handoff_request
     if {$case eq "early"} { handoff_page_request }
+    if {$case eq "clearEarly"} { retry::server $goalCleared }
     if {$case eq "pageShape"} {
         retry::server [format {{"id":%s,"result":{"thread":{"id":"t1","status":{"type":"active","activeFlags":[]},"turns":[],"ephemeral":false},"model":"fixture-model","modelProvider":"openai","initialTurnsPage":null,"data":%s}}} $resumeId [page_rows]]
     } else { handoff_reply {[]} }
@@ -5751,6 +5754,18 @@ foreach case {failed thread early error contradictory resumeShape pageShape comp
             handoff_page_reply [page_rows inProgress failed]
             handoff_page_request
             handoff_page_reply [format {[%s]} [page_row $successorTurn inProgress]]
+        }
+        clearEarly { handoff_page_request; handoff_page_reply [page_rows] }
+        goalUpdated {
+            retry::server {{"method":"thread/goal/updated","params":{"threadId":"t1"}}}
+            handoff_page_request
+            handoff_page_reply [page_rows]
+        }
+        clearLate {
+            handoff_page_request
+            handoff_page_reply [format {[%s]} [page_row $autoTurn interrupted]]
+            retry::server $goalCleared
+            successor_started
         }
     }
     completed $successorTurn failed cyberPolicy
