@@ -195,13 +195,15 @@ WebSocket messages are bounded to 128 MiB, matching the native Codex
 remote client, so large session histories can pass through the wrapper.
 A primary backend disconnect cancels all pending retries and automatic recovery,
 retires the lost bridge and connection state, and keeps the private endpoint and
-native TUI alive. The native client's reconnect attempts open fresh owned proxy
-bridges; the wrapper adds no reconnect loop. Temporary picker connections remain
-isolated, including when a picker reconnects first. Only a real thread activation
-selects the replacement primary connection. Reattachment forwards native requests
-and preserves native settings; it never replays interrupted work, submits
-`continue`, resumes a goal, or consumes an account reset. Fresh manually submitted
-work remains eligible for the structured retry rules below.
+native TUI alive. The wrapper pings the primary proxy connection every 30
+seconds, so a replaced shared daemon is noticed without user input. The native
+client's reconnect attempts open fresh owned proxy bridges; the wrapper adds no
+reconnect loop. Temporary picker connections remain isolated, including when a
+picker reconnects first. Only a real thread activation selects the replacement
+primary connection. Reattachment forwards native requests and preserves native
+settings; it never replays interrupted work, submits `continue`, resumes a goal,
+or consumes an account reset. Fresh manually submitted work remains eligible for
+the structured retry rules below.
 
 If a replacement remains unavailable, the TUI retains its draft, keyboard control
 and ordinary exit behavior. Exit diagnostics report an unrestored connection and

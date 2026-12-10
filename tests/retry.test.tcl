@@ -5409,6 +5409,9 @@ auxiliary::event $ticket picker text {{"id":"initialize","method":"initialize","
 auxiliary::event $ticket picker text {{"id":31,"method":"thread/list","params":{}}}
 check {![info exists client] && $recovery::target eq "t1" && [llength $routed] == 2} \
     "reconnecting picker became the primary client"
+# Client-mode Tcllib state exposes which bridge pings its proxy.
+websocket::New picker-bridge {} 0
+websocket::New old-bridge {} 0
 set mainTicket [incr transport::sequence]
 set auxiliary::clients(new-client) old-bridge
 set auxiliary::backends(old-bridge) new-client
@@ -5416,6 +5419,10 @@ set auxiliary::tickets(new-client) $mainTicket
 auxiliary::event $mainTicket new-client text $resumeRequest
 check {$client eq "new-client" && $backend eq "old-bridge" && $recovery::target eq "t1"} \
     "activation did not promote the new bridge or lost verified advice before acknowledgement"
+check {[set websocket::Connection_old-bridge(-keepalive)] == 30 && \
+    [set websocket::Connection_picker-bridge(-keepalive)] == 0} "only the promoted bridge pings its proxy"
+websocket::configure old-bridge -keepalive 0
+unset websocket::Connection_old-bridge websocket::Connection_picker-bridge
 check {[lindex $sent end] eq $resumeRequest} "reattachment reapplied launch permissions"
 set pending $recovery::pending
 set routedBefore $routed
@@ -5841,8 +5848,10 @@ proc backend_event {socket type message} {
 set child [lindex [pid $backend] 0]
 set startup ""
 set deadline ""
+set keepalive 0
 set failed [catch {
     backend_attach 3000
+    set keepalive [set websocket::Connection_${backend}(-keepalive)]
     set ready 1
     if {$ready == 1} {
         native_backend_send "\n$request\n"
@@ -5858,6 +5867,7 @@ rename backend_event {}
 rename native_backend_event backend_event
 if {$failed} { error $message }
 check {$ready == 1} "fake backend startup timed out"
+check {$keepalive == 30} "attached proxy connection sends no keepalive pings"
 check {$frameReady == 1} "fake backend frame timed out"
 check {[huddle equal [::huddle::json2huddle $frame] [::huddle::json2huddle $request]]} "proxy WebSocket framing changed JSON data or types"
 check {$frame eq "\n$request\n"} "unchanged proxy JSON lost its original whitespace"

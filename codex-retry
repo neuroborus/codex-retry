@@ -2577,6 +2577,7 @@ proc auxiliary::event {ticket socket type message} {
                             ![automatic::is $object dict params]} { error "invalid thread activation" }
                         set ::client $socket
                         set ::backend $clients($socket)
+                        backend_keepalive
                         set ::transport::generation $ticket
                         set ::retry::usedIds {}
                         if {[info exists ids($socket)]} { set ::retry::usedIds $ids($socket) }
@@ -3075,12 +3076,16 @@ proc backend_upgraded {channel ready {ticket ""}} {
     {*}[dict get $state callback] $channel $ready
 }
 
+# A proxy whose daemon was replaced reports the loss only when written to.
+proc backend_keepalive {} { catch {websocket::configure $::backend -keepalive 30} }
+
 proc backend_attach {{timeout 10000}} {
     set ::backendReady 0
     backend_upgrade $::backend {apply {{channel ready} {set ::backendReady [expr {$ready ? 1 : -1}]}}} $timeout
     vwait ::backendReady
     if {$::backendReady != 1} { error "shared app-server WebSocket attachment failed or timed out" }
     websocket::takeover $::backend [list transport::dispatch $::transport::generation backend_event] 0
+    backend_keepalive
 }
 
 proc start_backend {options} {
