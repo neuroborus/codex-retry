@@ -745,6 +745,18 @@ proc automatic::client {object} {
     }
     if {$method eq "" || (![dict get $flags auto_reset_limit] && \
         ![dict get $flags auto_continue_after_stop])} { return }
+    # An excludeTurns resume reply lists no turns; only the first turns page of
+    # that thread after it may stand in for the snapshot. An uncorrelated first
+    # page closes this path.
+    if {$method eq "thread/turns/list" && $handoff ne "" && [dict get $handoff rpcId] ne "" && \
+        [dict get $handoff replied] && ![dict exists $handoff list] && ![dict exists $handoff paged] && \
+        [text $object params threadId] eq [dict get $handoff threadId]} {
+        if {[huddle exists $object id] && [huddle type $object id] in {string number} && \
+            ![dict exists $::retry::usedIds [json_dump [huddle get $object id]]] && \
+            [json_dump [huddle get $object id]] ne [dict get $handoff rpcId]} {
+            dict set handoff list [json_dump [huddle get $object id]]
+        } else { dict set handoff paged 1 }
+    }
     if {[read_only $method]} { return }
     set thread [text $object params threadId]
     if {$current ne "" && $thread ne "" && $thread ne [dict get $current threadId]} { cancel }
@@ -838,13 +850,20 @@ proc automatic::adopt {turn} {
     dict set live $thread [text $turn id]
     set handoff {}
 }
-# Every copy in both views of the reattach resume reply must agree on one successor.
+# Every copy in both views of the reattach resume reply, or in the turns page
+# after it, must agree on one successor.
 proc automatic::resumed {rpc {result ""}} {
     variable handoff
-    if {$handoff eq "" || [dict get $handoff rpcId] ne $rpc} { return }
+    if {$handoff eq "" || $rpc ni [list [dict get $handoff rpcId] [field $handoff list]]} { return }
+    set paths {{thread turns} {initialTurnsPage data}}
+    if {$rpc eq [field $handoff list]} {
+        dict unset handoff list
+        dict set handoff paged 1
+        set paths {data}
+    }
     if {$result eq ""} { cancel; return }
     set rows {}
-    foreach path {{thread turns} {initialTurnsPage data}} {
+    foreach path $paths {
         if {![is $result list {*}$path]} { continue }
         set turns [huddle get $result {*}$path]
         for {set i 0} {$i < [huddle llength $turns]} {incr i} { lappend rows [huddle get $turns $i] }
@@ -864,7 +883,8 @@ proc automatic::resumed {rpc {result ""}} {
     set candidate ""
     foreach row $rows {
         if {[text $row id] ne [lindex [dict keys $active] 0]} { continue }
-        if {![successor $row]} { cancel; return }
+        # Progress tolerated before the turns page must be the successor's own.
+        if {![successor $row] || [field $handoff progress] ni [list "" [text $row id]]} { cancel; return }
         set candidate $row
     }
     adopt $candidate
@@ -1025,19 +1045,29 @@ proc automatic::server {object {goalMetadata 0}} {
     if {$response && $id eq [field $::retry::current rpcId]} { goal::reconcile $object }
     if {$handoff ne ""} {
         # Events never adopt before the reattach reply, but conflicts drop the handoff at once.
+        # Between that reply and its turns page, one non-root turn may progress;
+        # only the page may then adopt it.
         set root [dict get $handoff turnId]
         set same [expr {$thread eq [dict get $handoff threadId]}]
-        if {$method in {account/updated account/gatewayOAuth/changed} || ($same && \
-            ([invalidates $method $goalMetadata] || ($progress && [text $object params turnId] ne $root) || \
+        set tolerated [expr {$progress && $activityTurn ni [list "" $root] && [dict get $handoff replied] && \
+            ![dict exists $handoff paged] && [field $handoff progress] in [list "" $activityTurn] && \
+            ($method ni {item/started item/completed} || \
+             ([is $object dict params item] && [text $object params item type] ne ""))}]
+        if {$response && $id eq [field $handoff list]} {
+            if {![huddle exists $object error] && [is $object list result data]} {
+                resumed $id [huddle get $object result]
+            } else { resumed $id }
+        } elseif {$method in {account/updated account/gatewayOAuth/changed} || ($same && \
+            ([invalidates $method $goalMetadata] || ($progress && $activityTurn ne $root && !$tolerated) || \
              ($method in {item/started item/completed} && [text $object params item type] eq "userMessage") || \
              ($method eq "turn/completed" && \
               ($turn ne $root || [text $object params turn status] ne "interrupted")) || \
-             ($method eq "turn/started" && \
-              (![is $object dict params turn] || ![successor [huddle get $object params turn]]))))} {
+             ($method eq "turn/started" && (![is $object dict params turn] || \
+              ![successor [huddle get $object params turn]] || [dict exists $handoff progress]))))} {
             cancel
         } elseif {$same && $method eq "turn/started" && [dict get $handoff replied]} {
             adopt [huddle get $object params turn]
-        }
+        } elseif {$same && $tolerated} { dict set handoff progress $activityTurn }
     }
     if {$current eq ""} { return $visible }
     if {$method eq "" && $id ne "" && $id eq [field $current opId]} {
@@ -1948,8 +1978,9 @@ proc retry::client {json {manual 1}} {
     set object [automatic::decode $json]
     set message [json_value $object]
     set method [field $message method]
-    # A reused bound activation ID makes its reattach reply ambiguous.
-    if {[huddle exists $object id] && [json_dump [huddle get $object id]] eq [field $::automatic::handoff rpcId]} {
+    # A reused bound activation or turns-page ID makes its reattach reply ambiguous.
+    if {[huddle exists $object id] && [json_dump [huddle get $object id]] in \
+        [list [field $::automatic::handoff rpcId] [field $::automatic::handoff list]]} {
         automatic::cancel
     }
     if {$manual && [recovery::helper_client $object]} { return }
@@ -2170,7 +2201,8 @@ proc retry::unrelated {node} {
         $id ne [field $::recovery::pending rpcId] && ![dict exists $::retry::internal $id] && \
         $id ne [field $::goal::pending rpcId] && \
         ![dict exists $::recovery::helperRequests $id] && \
-        $id ne [field $::automatic::current rpcId] && ![dict exists $::automatic::ids $id] && \
+        $id ne [field $::automatic::current rpcId] && $id ne [field $::automatic::handoff list] && \
+        ![dict exists $::automatic::ids $id] && \
         ($::retry::current eq "" || $id ne [field $::retry::current rpcId])}]
 }
 proc retry::members {node} {

@@ -28,7 +28,8 @@ documentation in English.
   work. Error notifications, reconnect banners and elapsed time grant no action;
   proxy/TUI disconnection still cancels recovery, except that
   `auto_continue_after_stop` may adopt the single verified daemon-recovery
-  successor of a running owned turn through the reattached TUI's resume.
+  successor of a running owned turn through the reattached TUI's resume or its
+  first turns page.
   Deploy source changes only in new wrapper processes; never intervene in an
   existing live session.
 - Use the public tDOM 0.9.3+ API for strict typed JSON decoding, rejecting

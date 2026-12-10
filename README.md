@@ -371,7 +371,7 @@ follow-up. This model-stream recovery does not change the proxy/TUI disconnect
 contract: losing that connection still cancels pending work. With
 `auto_continue_after_stop`, the daemon-recovery successor (`rootTurnId`) of a
 running owned turn can still be adopted, once and only through the reattached
-TUI's accepted resume of that thread.
+TUI's accepted resume of that thread or its first turns page after it.
 
 Before observable progress, recovery reuses the original input and settings with
 a fresh request ID, even when both recovery flags are false. This starts
@@ -577,8 +577,9 @@ Manual turn/thread changes other than that verified steering, settings or goal
 changes, conflicting same-thread activity, account changes and disconnection
 cancel pending recovery, including overload/transport retries of its automatic
 continuation. Adoption after disconnection requires the reattach resume reply,
-or a later `turn/started`, to show a single consistent successor rooted in the
-owned turn. The owned turn's expected `interrupted` completion preserves the
+the reattached TUI's first turns page of that thread after it, or a later
+`turn/started`, to show a single consistent successor rooted in the owned turn.
+The owned turn's expected `interrupted` completion preserves the
 handoff, and metadata reads keep it as before. The owned turn reaching
 `completed` or `failed` drops it, as do unechoed steering, user input,
 conflicting same-thread activity or invalidations, manual requests, account

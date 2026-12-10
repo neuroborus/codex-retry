@@ -5637,6 +5637,133 @@ fire
 completed $successorTurn failed cyberPolicy
 check {[llength $sent] == 1 && [dict size $timers] == 0} "duplicate successor events repeated the follow-up"
 auto_followup
+# A reattached TUI may resume with excludeTurns and read the snapshot from its
+# first turns page. The successor may already run before reconnect.
+proc handoff_page_request {{thread t1}} {
+    set ::pageId [json::write string page-[incr ::autoSequence]]
+    retry::client [format {{"id":%s,"method":"thread/turns/list","params":{"threadId":"%s","cursor":null,"limit":5,"sortDirection":"desc","itemsView":"notLoaded"}}} $::pageId $thread]
+}
+proc handoff_page_reply {rows} {
+    retry::server [format {{"id":%s,"result":{"data":%s,"nextCursor":null}}} $::pageId $rows]
+}
+proc page_row {id status {root ""}} {
+    if {$root eq ""} { set root $::autoTurn }
+    format {{"id":"%s","rootTurnId":"%s","items":[],"itemsView":"notLoaded","status":"%s"}} $id $root $status
+}
+proc page_rows {{status inProgress} {own interrupted}} {
+    format {[%s,%s]} [page_row $::successorTurn $status] [page_row $::autoTurn $own]
+}
+set reasoning {{"type":"reasoning","id":"recovery-reasoning","summary":[],"content":[]}}
+handoff_begin
+handoff_request
+handoff_reply {[]}
+user_event item/started $reasoning $successorTurn
+handoff_page_request
+user_event item/completed $reasoning $successorTurn
+check {[handoff_page_reply [page_rows]] == 1} "turns page reply was hidden from the TUI"
+completed $successorTurn failed cyberPolicy
+check {[dict size $timers] == 1 && $sent eq ""} "turns-page daemon-recovery successor lost continuation eligibility"
+fire
+auto_followup
+check {[llength $sent] == 1} "turns-page successor sent more than one follow-up"
+foreach first {adopted empty} {
+    handoff_begin
+    handoff_request
+    handoff_reply {[]}
+    handoff_page_request
+    handoff_page_reply [expr {$first eq "adopted" ? [page_rows] : [format {[%s]} [page_row $autoTurn interrupted]]}]
+    handoff_page_reply [page_rows]
+    handoff_page_request
+    handoff_page_reply [page_rows]
+    completed $successorTurn failed cyberPolicy
+    if {$first eq "adopted"} {
+        fire
+        completed $successorTurn failed cyberPolicy
+        check {[llength $sent] == 1 && [dict size $timers] == 0} "a repeated turns page repeated the follow-up"
+        auto_followup
+    } else {
+        check {$automatic::current eq "" && [dict size $timers] == 0 && $sent eq ""} "a later turns page adopted a successor"
+    }
+}
+foreach case {failed thread early error contradictory resumeShape pageShape completed rootFailed live
+    rerooted foreign user untyped finished request reused} {
+    handoff_begin
+    handoff_request
+    if {$case eq "early"} { handoff_page_request }
+    if {$case eq "pageShape"} {
+        retry::server [format {{"id":%s,"result":{"thread":{"id":"t1","status":{"type":"active","activeFlags":[]},"turns":[],"ephemeral":false},"model":"fixture-model","modelProvider":"openai","initialTurnsPage":null,"data":%s}}} $resumeId [page_rows]]
+    } else { handoff_reply {[]} }
+    switch -- $case {
+        failed { handoff_page_request; handoff_page_reply [page_rows failed] }
+        thread { handoff_page_request t2; handoff_page_reply [page_rows] }
+        early { handoff_page_reply [page_rows] }
+        error {
+            handoff_page_request
+            retry::server [format {{"id":%s,"error":{"code":-1,"message":"rejected page"}}} $pageId]
+        }
+        contradictory {
+            handoff_page_request
+            retry::server [format {{"id":%s,"error":{"code":-1,"message":"rejected page"},"result":{"data":%s,"nextCursor":null}}} $pageId [page_rows]]
+        }
+        resumeShape {
+            handoff_page_request
+            retry::server [format {{"id":%s,"result":{"thread":{"id":"t1","turns":%s},"initialTurnsPage":{"data":%s}}}} $pageId [page_rows] [page_rows]]
+        }
+        pageShape {}
+        completed - rootFailed {
+            handoff_page_request
+            handoff_page_reply [page_rows inProgress [expr {$case eq "completed" ? "completed" : "failed"}]]
+        }
+        live {
+            handoff_page_request
+            handoff_page_reply [format {[%s,%s]} [page_row $successorTurn inProgress] [page_row other-live inProgress other-live]]
+        }
+        rerooted { handoff_page_request; handoff_page_reply [format {[%s]} [page_row $successorTurn inProgress other-root]] }
+        foreign {
+            user_event item/started $reasoning foreign-$autoSequence
+            handoff_page_request
+            handoff_page_reply [page_rows]
+        }
+        user {
+            user_event item/started {} $successorTurn
+            handoff_page_request
+            handoff_page_reply [page_rows]
+        }
+        untyped {
+            user_event item/started {{"type":["userMessage"],"id":"untyped-user"}} $successorTurn
+            handoff_page_request
+            handoff_page_reply [page_rows]
+        }
+        finished {
+            handoff_page_request
+            completed $successorTurn failed cyberPolicy
+            handoff_page_reply [page_rows]
+        }
+        request {
+            handoff_page_request
+            retry::client {{"id":"page-settings","method":"thread/settings/update","params":{"threadId":"t1","effort":"low"}}}
+            handoff_page_reply [page_rows]
+        }
+        reused {
+            set pageId [json::write string read-$autoSequence]
+            retry::client [format {{"id":%s,"method":"thread/read","params":{"threadId":"t1"}}} $pageId]
+            retry::client [format {{"id":%s,"method":"thread/turns/list","params":{"threadId":"t1","limit":5}}} $pageId]
+            handoff_page_reply [page_rows inProgress failed]
+            handoff_page_request
+            handoff_page_reply [format {[%s]} [page_row $successorTurn inProgress]]
+        }
+    }
+    completed $successorTurn failed cyberPolicy
+    check {$automatic::current eq "" && [dict size $timers] == 0 && $sent eq ""} "unverified turns-page successor ($case) was adopted"
+}
+handoff_begin
+handoff_request
+handoff_reply {[]}
+handoff_page_request
+handoff_page_reply [format {[%s]} [page_row $autoTurn interrupted]]
+check {$automatic::handoff ne ""} "a turns page without active work dropped the handoff"
+user_event item/started $reasoning $successorTurn
+check {$automatic::handoff eq ""} "progress after an applied turns page kept the handoff"
 automatic::cancel
 retry::reset
 lassign $availability transport::reattaching transport::unavailable recovery::target recovery::lastTarget
