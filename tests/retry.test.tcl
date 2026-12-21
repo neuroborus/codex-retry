@@ -6358,6 +6358,16 @@ puts $channel {
     flush stdout
     if {[gets stdin line] < 0 || $line ne "exit"} { exit 2 }
     if {[exec stty size <@stdin] ne "24 80"} { exit 3 }
+    # Busy output must not stop window changes from reaching the TUI.
+    puts RESIZE_READY
+    flush stdout
+    set deadline [expr {[clock milliseconds] + 5000}]
+    while {[exec stty size <@stdin] ne "30 100"} {
+        if {[clock milliseconds] > $deadline} { exit 5 }
+        puts [string repeat x 1000]
+    }
+    puts RESIZED
+    flush stdout
     # Closing the terminal is not process exit. A premature PTY close sends HUP.
     close stdin
     close stdout
@@ -6519,6 +6529,18 @@ set driver {
             eof { error "TUI exited before restoring terminal mode" }
         }
         send -- "exit\r"
+        expect -timeout 2 {
+            -exact RESIZE_READY {}
+            timeout { error "resize readiness timed out" }
+            eof { error "TUI exited before resizing" }
+        }
+        exec sh -c {for i in $(seq 3000); do kill -s WINCH -- "-$1"; done} sh $wrapper
+        stty rows 30 columns 100 < $spawn_out(slave,name)
+        expect {
+            -exact RESIZED {}
+            timeout { error "window change was not forwarded" }
+            eof { error "TUI exited before the window change" }
+        }
         expect {
             eof {}
             timeout { error "TUI exit timed out" }

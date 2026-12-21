@@ -3037,6 +3037,23 @@ proc terminal::pipe {command mode} {
     open [linsert $command 1 sh -c {trap '' INT TSTP; exec "$@"} codex-retry] $mode
 }
 
+# An Expect trap takes threaded Tcl's notifier locks inside the signal handler,
+# so frequent window changes can deadlock a busy event loop. A shell, whose trap
+# interrupts wait, reports them, and any before its trap, through a pipe and
+# exits once this process closes it.
+proc terminal::watch {} {
+    set channel [pipe [list | sh -c {trap echo WINCH; echo; exec 3<&0; cat <&3 >/dev/null &
+        while kill -0 $! 2>/dev/null; do wait $!; done}] r+]
+    fconfigure $channel -blocking 0
+    fileevent $channel readable [list terminal::resized $channel]
+    return $channel
+}
+
+proc terminal::resized {channel} {
+    if {[read $channel] ne ""} { resize }
+    if {[eof $channel]} { fileevent $channel readable "" }
+}
+
 proc shutdown {status} {
     set ::signalStatus $status
     cleanup
@@ -3823,7 +3840,7 @@ proc main {arguments} {
     set port [lindex [fconfigure $::listener -sockname] 2]
     set ::presentation::endpoint ws://127.0.0.1:$port/
     # A parent can close our PTY after EOF while Tcl is still finalizing.
-    exit -onexit {trap SIG_IGN {SIGHUP SIGWINCH}}
+    exit -onexit {trap SIG_IGN SIGHUP}
     trap {shutdown 143} SIGTERM
     trap {shutdown 129} SIGHUP
     trap terminal::interrupt SIGINT
@@ -3849,8 +3866,8 @@ proc main {arguments} {
     fconfigure stdout -encoding binary -translation binary
     fconfigure $::user_spawn_id -encoding binary -translation binary
     remove_nulls -i $tuiSpawn 0
+    set watcher [terminal::watch]
     resize
-    trap resize SIGWINCH
     # Expect resolves indirect spawn-ID variables in the global scope.
     set ::terminal::input $::user_spawn_id
     set killTimer ""
@@ -3868,7 +3885,7 @@ proc main {arguments} {
     } finally {
         after cancel $killTimer
     }
-    trap SIG_IGN SIGWINCH
+    catch {close $watcher}
     set result [wait -i $tuiSpawn]
     close -i $tuiSpawn
     unset ::tuiPid tuiSpawn
